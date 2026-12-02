@@ -1,0 +1,76 @@
+{
+  "schema": [
+    {
+      "name": "gridSize",
+      "type": "number",
+      "label": "Grid Size (Cells)",
+      "default": 20,
+      "min": 12,
+      "max": 30,
+      "step": 2
+    },
+    {
+      "name": "foodPerTheme",
+      "type": "number",
+      "label": "Food Per Theme Shift",
+      "default": 5,
+      "min": 1,
+      "max": 10,
+      "step": 1
+    },
+    {
+      "name": "normalBaseTickMs",
+      "type": "number",
+      "label": "Normal Start Tick (ms)",
+      "default": 120,
+      "min": 80,
+      "max": 180,
+      "step": 5
+    },
+    {
+      "name": "normalMinTickMs",
+      "type": "number",
+      "label": "Normal Min Tick (ms)",
+      "default": 70,
+      "min": 45,
+      "max": 110,
+      "step": 5
+    },
+    {
+      "name": "speedScalePerFoodMs",
+      "type": "number",
+      "label": "Speedup Per Food (ms)",
+      "default": 1.25,
+      "min": 0.5,
+      "max": 3,
+      "step": 0.25
+    },
+    {
+      "name": "defaultMusicVolume",
+      "type": "number",
+      "label": "Default Music Volume",
+      "default": 0.25,
+      "min": 0,
+      "max": 1,
+      "step": 0.05
+    },
+    {
+      "name": "defaultSfxVolume",
+      "type": "number",
+      "label": "Default SFX Volume",
+      "default": 0.6,
+      "min": 0,
+      "max": 1,
+      "step": 0.05
+    }
+  ],
+  "values": {
+    "gridSize": 20,
+    "foodPerTheme": 5,
+    "normalBaseTickMs": 120,
+    "normalMinTickMs": 70,
+    "speedScalePerFoodMs": 1.25,
+    "defaultMusicVolume": 0.25,
+    "defaultSfxVolume": 0.6
+  }
+}

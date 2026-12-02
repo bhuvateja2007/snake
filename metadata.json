@@ -1,0 +1,6 @@
+{
+  "name": "Chroma Snake",
+  "description": "An offline-ready arcade snake game that evolves through 10 vibrant color themes as your score climbs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

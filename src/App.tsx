@@ -1,0 +1,1391 @@
+import {Sparkles} from 'lucide-react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {ConnectivityBanner} from './components/ConnectivityBanner';
+import {GameHud} from './components/GameHud';
+import {
+  EndGameOverlay,
+  HowToPlayOverlay,
+  PauseMenuOverlay,
+  SettingsOverlay,
+  StartOverlay,
+} from './components/GameOverlays';
+import {TouchDpad} from './components/TouchDpad';
+import {
+  clamp,
+  computeTickMs,
+  DIR_ANGLE,
+  Direction,
+  enqueueDirection,
+  FloatingPopup,
+  getThemeForScore,
+  GridPoint,
+  interpolateTheme,
+  OPPOSITE_DIR,
+  Particle,
+  prefersReducedMotion,
+  RunStats,
+  safeReadStorage,
+  safeWriteStorage,
+  spawnFoodCell,
+  stepSnakeTick,
+} from './game/chromaEngine';
+import {
+  ChromaTheme,
+  DifficultyTier,
+  GAME_CONFIG,
+  getConfig,
+  STORAGE_KEYS,
+} from './game/constants';
+import {gameAudio} from './utils/gameAudio';
+
+type GameStatus = 'START' | 'PLAYING' | 'GAME_OVER' | 'VICTORY';
+
+interface GameState {
+  status: GameStatus;
+  score: number;
+  level: number;
+}
+
+const isCoarsePointer = (): boolean =>
+  typeof window !== 'undefined' &&
+  (window.matchMedia?.('(pointer: coarse)').matches ?? false);
+
+function prepareCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+): void {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const targetW = Math.floor(width * dpr);
+  const targetH = Math.floor(height * dpr);
+  if (ctx.canvas.width !== targetW || ctx.canvas.height !== targetH) {
+    ctx.canvas.width = targetW;
+    ctx.canvas.height = targetH;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+export default function App() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const canvasWidth = getConfig('baseCanvasWidth');
+  const canvasHeight = getConfig('baseCanvasHeight');
+  const gridSize = getConfig('gridSize');
+  const totalCells = gridSize * gridSize;
+
+  // --- PERSISTENT PREFERENCES & STATS ---
+  const [bestScore, setBestScore] = useState<number>(() =>
+    Math.max(0, Number(safeReadStorage(STORAGE_KEYS.bestScore, 0)) || 0),
+  );
+  const [stats, setStats] = useState<RunStats>(() =>
+    safeReadStorage<RunStats>(STORAGE_KEYS.stats, {
+      gamesPlayed: 0,
+      totalFood: 0,
+      highestThemeIndex: 0,
+    }),
+  );
+  const [difficulty, setDifficulty] = useState<DifficultyTier>(() => {
+    const saved = safeReadStorage<string>(STORAGE_KEYS.difficulty, 'normal');
+    return saved === 'easy' || saved === 'hard' ? saved : 'normal';
+  });
+  const [vibrationEnabled, setVibrationEnabled] = useState<boolean>(() =>
+    Boolean(safeReadStorage(STORAGE_KEYS.vibrationEnabled, true)),
+  );
+  const [sfxMuted, setSfxMuted] = useState<boolean>(() => {
+    const muted = Boolean(safeReadStorage(STORAGE_KEYS.sfxMuted, false));
+    gameAudio.setMuted(muted);
+    return muted;
+  });
+  const [musicMuted, setMusicMuted] = useState<boolean>(() => {
+    const muted = Boolean(safeReadStorage(STORAGE_KEYS.musicMuted, false));
+    gameAudio.setMusicMuted(muted);
+    return muted;
+  });
+  const [dpadEnabled, setDpadEnabled] = useState<boolean>(() =>
+    Boolean(safeReadStorage(STORAGE_KEYS.dpadEnabled, isCoarsePointer())),
+  );
+  const [assistOn, setAssistOn] = useState<boolean>(() =>
+    Boolean(safeReadStorage(STORAGE_KEYS.assistEnabled, false)),
+  );
+
+  // Sync audio defaults
+  useEffect(() => {
+    gameAudio.setVolume(getConfig('defaultSfxVolume'));
+    gameAudio.setMusicVolume(getConfig('defaultMusicVolume'));
+  }, []);
+
+  // --- MODAL / HUD STATE ---
+  const [gameState, setGameState] = useState<GameState>({
+    status: 'START',
+    score: 0,
+    level: 1,
+  });
+  const [isGameMenuOpen, setIsGameMenuOpen] = useState(false);
+  const [isHowToPlayOpen, setIsHowToPlayOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [themeToast, setThemeToast] = useState<{
+    name: string;
+    accent: string;
+    accentText: string;
+  } | null>(null);
+  const [scoreBump, setScoreBump] = useState(false);
+  const [newBestRun, setNewBestRun] = useState(false);
+  const [snakeLengthUi, setSnakeLengthUi] = useState<number>(
+    getConfig('initialSnakeLength'),
+  );
+  const [isTouchDevice, setIsTouchDevice] = useState(isCoarsePointer);
+
+  // Refs synced for 60fps loop
+  const gameStateRef = useRef(gameState);
+  gameStateRef.current = gameState;
+  const isGameMenuOpenRef = useRef(isGameMenuOpen);
+  isGameMenuOpenRef.current = isGameMenuOpen;
+  const isHowToPlayOpenRef = useRef(isHowToPlayOpen);
+  isHowToPlayOpenRef.current = isHowToPlayOpen;
+  const isSettingsOpenRef = useRef(isSettingsOpen);
+  isSettingsOpenRef.current = isSettingsOpen;
+  const difficultyRef = useRef(difficulty);
+  difficultyRef.current = difficulty;
+  const assistOnRef = useRef(assistOn);
+  assistOnRef.current = assistOn;
+  const vibrationRef = useRef(vibrationEnabled);
+  vibrationRef.current = vibrationEnabled;
+  const bestScoreRef = useRef(bestScore);
+  bestScoreRef.current = bestScore;
+
+  // --- SIMULATION REFS (60fps zero-react-rerender simulation state) ---
+  const snakeRef = useRef<GridPoint[]>([]);
+  const prevSnakeRef = useRef<GridPoint[]>([]);
+  const dirRef = useRef<Direction>('right');
+  const turnQueueRef = useRef<Direction[]>([]);
+  const foodRef = useRef<GridPoint>({x: 14, y: 10});
+  const tickAccumMsRef = useRef(0);
+  const currentTickMsRef = useRef(120);
+  const launchGraceRef = useRef(0);
+  const dyingTimerRef = useRef(0);
+  const shakeTimerRef = useRef(0);
+  const crashFlashRef = useRef(0);
+  const assistGraceUsedRef = useRef(false);
+  const scoreRef = useRef(0);
+  const elapsedTimeRef = useRef(0);
+
+  // Theme interpolation refs
+  const activeThemeIdxRef = useRef(0);
+  const themeFromRef = useRef<ChromaTheme>(getThemeForScore(0).theme);
+  const themeToRef = useRef<ChromaTheme>(getThemeForScore(0).theme);
+  const themeFadeProgressRef = useRef(1);
+  const blendedThemeRef = useRef<ChromaTheme>(getThemeForScore(0).theme);
+
+  // VFX refs
+  const particlesRef = useRef<Particle[]>([]);
+  const popupsRef = useRef<FloatingPopup[]>([]);
+  const toastTimeoutRef = useRef<number | null>(null);
+  const bumpTimeoutRef = useRef<number | null>(null);
+
+  // Detect touch pointer dynamically
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+        setIsTouchDevice(true);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, []);
+
+  // Sync document.body.dataset.state for predictable testing & state parity
+  useEffect(() => {
+    let bodyState = 'title';
+    if (gameState.status === 'START') {
+      bodyState = 'title';
+    } else if (gameState.status === 'PLAYING') {
+      bodyState =
+        isGameMenuOpen || isSettingsOpen || isHowToPlayOpen
+          ? 'paused'
+          : 'playing';
+    } else {
+      bodyState = 'gameover';
+    }
+    document.body.dataset.state = bodyState;
+  }, [gameState.status, isGameMenuOpen, isSettingsOpen, isHowToPlayOpen]);
+
+  // Sync procedural arcade background music
+  useEffect(() => {
+    const playing =
+      gameState.status === 'PLAYING' &&
+      !isGameMenuOpen &&
+      !isHowToPlayOpen &&
+      !isSettingsOpen;
+    gameAudio.syncMusicPlaying(playing);
+  }, [gameState.status, isGameMenuOpen, isHowToPlayOpen, isSettingsOpen]);
+
+  // Victory / Defeat stingers
+  useEffect(() => {
+    if (gameState.status === 'GAME_OVER') {
+      gameAudio.playDefeatMotif();
+    } else if (gameState.status === 'VICTORY') {
+      gameAudio.playVictoryFanfare();
+    }
+  }, [gameState.status]);
+
+  const triggerHaptic = useCallback((pattern: number | number[]) => {
+    if (!vibrationRef.current) return;
+    try {
+      navigator.vibrate?.(pattern);
+    } catch {
+      // Ignore unsupported environments
+    }
+  }, []);
+
+  const showThemeBanner = useCallback((theme: ChromaTheme) => {
+    if (toastTimeoutRef.current !== null) {
+      window.clearTimeout(toastTimeoutRef.current);
+    }
+    setThemeToast({
+      name: theme.name,
+      accent: theme.accent,
+      accentText: theme.accentText,
+    });
+    toastTimeoutRef.current = window.setTimeout(() => {
+      setThemeToast(null);
+      toastTimeoutRef.current = null;
+    }, 2200);
+  }, []);
+
+  const clearRunTimers = useCallback(() => {
+    if (toastTimeoutRef.current !== null) {
+      window.clearTimeout(toastTimeoutRef.current);
+      toastTimeoutRef.current = null;
+    }
+    if (bumpTimeoutRef.current !== null) {
+      window.clearTimeout(bumpTimeoutRef.current);
+      bumpTimeoutRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearRunTimers(), [clearRunTimers]);
+
+  const seedBoardState = useCallback(
+    (scoreValue: number) => {
+      const initialLen = Math.max(2, getConfig('initialSnakeLength'));
+      const cy = Math.floor(gridSize / 2);
+      const headX = Math.max(initialLen, Math.floor(gridSize * 0.35));
+      const initialSnake: GridPoint[] = [];
+      for (let i = 0; i < initialLen; i += 1) {
+        initialSnake.push({x: headX - i, y: cy});
+      }
+      snakeRef.current = initialSnake;
+      prevSnakeRef.current = initialSnake.map((p) => ({...p}));
+      dirRef.current = 'right';
+      turnQueueRef.current = [];
+      foodRef.current = spawnFoodCell(initialSnake, gridSize) ?? {
+        x: Math.min(gridSize - 2, headX + 5),
+        y: cy,
+      };
+      tickAccumMsRef.current = 0;
+      currentTickMsRef.current = computeTickMs(
+        difficultyRef.current,
+        scoreValue,
+        assistOnRef.current,
+      );
+      dyingTimerRef.current = 0;
+      shakeTimerRef.current = 0;
+      crashFlashRef.current = 0;
+      assistGraceUsedRef.current = false;
+      particlesRef.current = [];
+      popupsRef.current = [];
+      scoreRef.current = scoreValue;
+      setSnakeLengthUi(initialSnake.length);
+
+      const {theme, index} = getThemeForScore(scoreValue);
+      activeThemeIdxRef.current = index;
+      themeFromRef.current = theme;
+      themeToRef.current = theme;
+      themeFadeProgressRef.current = 1;
+      blendedThemeRef.current = theme;
+    },
+    [gridSize],
+  );
+
+  useEffect(() => {
+    seedBoardState(0);
+  }, [seedBoardState]);
+
+  const startRun = useCallback(() => {
+    gameAudio.unlock();
+    clearRunTimers();
+    setThemeToast(null);
+    setScoreBump(false);
+    setIsGameMenuOpen(false);
+    setIsHowToPlayOpen(false);
+    setIsSettingsOpen(false);
+    setNewBestRun(false);
+
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+
+    seedBoardState(0);
+    launchGraceRef.current = getConfig('launchGraceSec');
+    setGameState({status: 'PLAYING', score: 0, level: 1});
+    gameAudio.playConfirmSelect();
+
+    // Update persistent games played count
+    setStats((prev) => {
+      const next = {...prev, gamesPlayed: prev.gamesPlayed + 1};
+      safeWriteStorage(STORAGE_KEYS.stats, next);
+      return next;
+    });
+  }, [clearRunTimers, seedBoardState]);
+
+  const quitToMenu = useCallback(() => {
+    clearRunTimers();
+    setThemeToast(null);
+    setIsGameMenuOpen(false);
+    setIsHowToPlayOpen(false);
+    setIsSettingsOpen(false);
+    seedBoardState(0);
+    setGameState({status: 'START', score: 0, level: 1});
+    gameAudio.playCrispClick();
+  }, [clearRunTimers, seedBoardState]);
+
+  // Support ?autostart=1 or ?autoplay query parameter for instant play
+  const hasAutoplayedRef = useRef(false);
+  useEffect(() => {
+    if (hasAutoplayedRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('autostart') === '1' || params.has('autoplay')) {
+      hasAutoplayedRef.current = true;
+      startRun();
+    }
+  }, [startRun]);
+
+  const queueDirection = useCallback((nextDir: Direction) => {
+    if (
+      gameStateRef.current.status !== 'PLAYING' ||
+      isGameMenuOpenRef.current ||
+      isHowToPlayOpenRef.current ||
+      isSettingsOpenRef.current ||
+      dyingTimerRef.current > 0
+    ) {
+      return;
+    }
+
+    gameAudio.unlock();
+
+    if (
+      launchGraceRef.current > 0 &&
+      OPPOSITE_DIR[nextDir] !== dirRef.current
+    ) {
+      launchGraceRef.current = 0;
+    }
+
+    turnQueueRef.current = enqueueDirection(
+      turnQueueRef.current,
+      dirRef.current,
+      nextDir,
+      2,
+    );
+  }, []);
+
+  // Swipe-anywhere gesture handler on gameplay viewport
+  useEffect(() => {
+    let activePointerId: number | null = null;
+    let x0 = 0;
+    let y0 = 0;
+    let turnedInGesture = false;
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        gameStateRef.current.status !== 'PLAYING' ||
+        isGameMenuOpenRef.current ||
+        isHowToPlayOpenRef.current ||
+        isSettingsOpenRef.current
+      ) {
+        return;
+      }
+      const target = e.target as Element | null;
+      if (target?.closest('header, button, [role="dialog"]')) {
+        return;
+      }
+      if (activePointerId !== null && !e.isPrimary) return;
+      activePointerId = e.pointerId;
+      x0 = e.clientX;
+      y0 = e.clientY;
+      turnedInGesture = false;
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerId !== activePointerId) return;
+      if (
+        gameStateRef.current.status !== 'PLAYING' ||
+        isGameMenuOpenRef.current ||
+        isHowToPlayOpenRef.current ||
+        isSettingsOpenRef.current
+      ) {
+        return;
+      }
+      const dx = e.clientX - x0;
+      const dy = e.clientY - y0;
+      const threshold = turnedInGesture
+        ? getConfig('swipeThresholdPx') + 8
+        : getConfig('swipeThresholdPx');
+
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < threshold) return;
+
+      const dir: Direction =
+        Math.abs(dx) > Math.abs(dy)
+          ? dx > 0
+            ? 'right'
+            : 'left'
+          : dy > 0
+            ? 'down'
+            : 'up';
+
+      queueDirection(dir);
+      x0 = e.clientX;
+      y0 = e.clientY;
+      turnedInGesture = true;
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.pointerId === activePointerId) {
+        activePointerId = null;
+      }
+    };
+
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [queueDirection]);
+
+  // Unified keyboard handler: Arrows/WASD, Enter/Space on Title/End, Esc/Space/P Pause
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const key = e.key;
+      const code = e.code;
+
+      if (key === 'Escape' || code === 'Escape') {
+        if (isHowToPlayOpenRef.current) {
+          e.preventDefault();
+          setIsHowToPlayOpen(false);
+          gameAudio.playCrispClick();
+          return;
+        }
+        if (isSettingsOpenRef.current) {
+          e.preventDefault();
+          setIsSettingsOpen(false);
+          gameAudio.playCrispClick();
+          return;
+        }
+        const status = gameStateRef.current.status;
+        if (status === 'PLAYING') {
+          e.preventDefault();
+          setIsGameMenuOpen((prev) => !prev);
+          gameAudio.playCrispClick();
+          return;
+        }
+        if (status === 'GAME_OVER' || status === 'VICTORY') {
+          e.preventDefault();
+          quitToMenu();
+          return;
+        }
+      }
+
+      // Title / End screen Start handshake via Enter or Space
+      if (
+        (key === 'Enter' || key === ' ' || code === 'Space') &&
+        !isHowToPlayOpenRef.current &&
+        !isSettingsOpenRef.current &&
+        !isGameMenuOpenRef.current
+      ) {
+        const status = gameStateRef.current.status;
+        if (
+          status === 'START' ||
+          status === 'GAME_OVER' ||
+          status === 'VICTORY'
+        ) {
+          const activeTag = document.activeElement?.tagName;
+          if (activeTag !== 'BUTTON') {
+            e.preventDefault();
+            startRun();
+            return;
+          }
+        }
+      }
+
+      // Pause toggle via Space or P during active play
+      if (
+        (key === ' ' || code === 'Space' || key === 'p' || key === 'P') &&
+        gameStateRef.current.status === 'PLAYING' &&
+        !isHowToPlayOpenRef.current &&
+        !isSettingsOpenRef.current
+      ) {
+        e.preventDefault();
+        setIsGameMenuOpen((prev) => !prev);
+        gameAudio.playCrispClick();
+        return;
+      }
+
+      // Directional steering
+      if (
+        gameStateRef.current.status === 'PLAYING' &&
+        !isGameMenuOpenRef.current &&
+        !isHowToPlayOpenRef.current &&
+        !isSettingsOpenRef.current
+      ) {
+        if (key === 'ArrowUp' || key === 'w' || key === 'W' || code === 'KeyW') {
+          e.preventDefault();
+          if (!e.repeat) queueDirection('up');
+        } else if (
+          key === 'ArrowDown' ||
+          key === 's' ||
+          key === 'S' ||
+          code === 'KeyS'
+        ) {
+          e.preventDefault();
+          if (!e.repeat) queueDirection('down');
+        } else if (
+          key === 'ArrowLeft' ||
+          key === 'a' ||
+          key === 'A' ||
+          code === 'KeyA'
+        ) {
+          e.preventDefault();
+          if (!e.repeat) queueDirection('left');
+        } else if (
+          key === 'ArrowRight' ||
+          key === 'd' ||
+          key === 'D' ||
+          code === 'KeyD'
+        ) {
+          e.preventDefault();
+          if (!e.repeat) queueDirection('right');
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [queueDirection, quitToMenu, startRun]);
+
+  // Auto-pause only when tab/app is actually hidden (mobile switch / minimize)
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (
+        document.hidden &&
+        gameStateRef.current.status === 'PLAYING' &&
+        !isGameMenuOpenRef.current
+      ) {
+        setIsGameMenuOpen(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () =>
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  const spawnBurst = useCallback(
+    (gridX: number, gridY: number, color: string, count: number) => {
+      const pad = 28;
+      const cellSize = (canvasWidth - pad * 2) / gridSize;
+      const cx = pad + (gridX + 0.5) * cellSize;
+      const cy = pad + (gridY + 0.5) * cellSize;
+      const reduced = prefersReducedMotion();
+      const total = reduced ? Math.min(4, count) : count;
+
+      for (let i = 0; i < total; i += 1) {
+        const angle = (Math.PI * 2 * i) / total + (Math.random() - 0.5) * 0.4;
+        const speed = 70 + Math.random() * 140;
+        particlesRef.current.push({
+          x: cx,
+          y: cy,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          radius: 3.5 + Math.random() * 4,
+          color,
+          alpha: 1,
+          life: 0,
+          maxLife: 0.38 + Math.random() * 0.18,
+        });
+      }
+    },
+    [canvasWidth, gridSize],
+  );
+
+  // --- SIMULATION UPDATE ---
+  const update = (deltaTime: number) => {
+    elapsedTimeRef.current += deltaTime;
+
+    if (themeFadeProgressRef.current < 1) {
+      const fadeSec = prefersReducedMotion()
+        ? 0.01
+        : Math.max(0.05, getConfig('themeTransitionSec'));
+      themeFadeProgressRef.current = Math.min(
+        1,
+        themeFadeProgressRef.current + deltaTime / fadeSec,
+      );
+      blendedThemeRef.current = interpolateTheme(
+        themeFromRef.current,
+        themeToRef.current,
+        themeFadeProgressRef.current,
+      );
+    }
+
+    if (particlesRef.current.length > 0) {
+      const nextParticles: Particle[] = [];
+      for (let i = 0; i < particlesRef.current.length; i += 1) {
+        const p = particlesRef.current[i];
+        p.life += deltaTime;
+        if (p.life < p.maxLife) {
+          p.x += p.vx * deltaTime;
+          p.y += p.vy * deltaTime;
+          p.vx *= 0.92;
+          p.vy *= 0.92;
+          p.alpha = 1 - p.life / p.maxLife;
+          nextParticles.push(p);
+        }
+      }
+      particlesRef.current = nextParticles;
+    }
+
+    if (popupsRef.current.length > 0) {
+      const nextPopups: FloatingPopup[] = [];
+      for (let i = 0; i < popupsRef.current.length; i += 1) {
+        const pop = popupsRef.current[i];
+        pop.life += deltaTime;
+        if (pop.life < pop.maxLife) {
+          pop.y -= 42 * deltaTime;
+          nextPopups.push(pop);
+        }
+      }
+      popupsRef.current = nextPopups;
+    }
+
+    if (shakeTimerRef.current > 0) {
+      shakeTimerRef.current = Math.max(0, shakeTimerRef.current - deltaTime);
+    }
+    if (crashFlashRef.current > 0) {
+      crashFlashRef.current = Math.max(0, crashFlashRef.current - deltaTime * 3);
+    }
+
+    if (
+      gameStateRef.current.status !== 'PLAYING' ||
+      isGameMenuOpenRef.current ||
+      isHowToPlayOpenRef.current ||
+      isSettingsOpenRef.current
+    ) {
+      return;
+    }
+
+    if (dyingTimerRef.current > 0) {
+      dyingTimerRef.current -= deltaTime;
+      if (dyingTimerRef.current <= 0) {
+        dyingTimerRef.current = 0;
+        setGameState((prev) => ({...prev, status: 'GAME_OVER'}));
+      }
+      return;
+    }
+
+    if (launchGraceRef.current > 0) {
+      launchGraceRef.current = Math.max(0, launchGraceRef.current - deltaTime);
+      return;
+    }
+
+    const tickMs = computeTickMs(
+      difficultyRef.current,
+      scoreRef.current,
+      assistOnRef.current,
+    );
+    currentTickMsRef.current = tickMs;
+    tickAccumMsRef.current += deltaTime * 1000;
+
+    while (tickAccumMsRef.current >= tickMs) {
+      tickAccumMsRef.current -= tickMs;
+
+      const snake = snakeRef.current;
+      if (snake.length === 0) break;
+
+      const prevSnapshot = snake.map((p) => ({...p}));
+      const stepRes = stepSnakeTick(
+        snake,
+        dirRef.current,
+        turnQueueRef.current,
+        foodRef.current,
+        gridSize,
+      );
+
+      dirRef.current = stepRes.nextDir;
+      turnQueueRef.current = stepRes.remainingQueue;
+
+      if (stepRes.outcome === 'collision') {
+        if (assistOnRef.current && !assistGraceUsedRef.current) {
+          assistGraceUsedRef.current = true;
+          tickAccumMsRef.current = 0;
+          break;
+        }
+        dyingTimerRef.current = prefersReducedMotion() ? 0.05 : 0.3;
+        shakeTimerRef.current = prefersReducedMotion() ? 0 : 0.32;
+        crashFlashRef.current = 1;
+        spawnBurst(snake[0].x, snake[0].y, blendedThemeRef.current.food, 16);
+        gameAudio.playCrashImpact();
+        triggerHaptic([30, 40, 30]);
+        tickAccumMsRef.current = 0;
+        break;
+      }
+
+      assistGraceUsedRef.current = false;
+      prevSnakeRef.current = prevSnapshot;
+      snakeRef.current = stepRes.nextSnake;
+
+      if (stepRes.outcome === 'ate' || stepRes.outcome === 'victory') {
+        const eatenFood = foodRef.current;
+        const nextScore = scoreRef.current + 1;
+        scoreRef.current = nextScore;
+        setSnakeLengthUi(stepRes.nextSnake.length);
+
+        if (nextScore > bestScoreRef.current) {
+          bestScoreRef.current = nextScore;
+          setBestScore(nextScore);
+          setNewBestRun(true);
+          safeWriteStorage(STORAGE_KEYS.bestScore, nextScore);
+        }
+
+        setScoreBump(true);
+        if (bumpTimeoutRef.current !== null) {
+          window.clearTimeout(bumpTimeoutRef.current);
+        }
+        bumpTimeoutRef.current = window.setTimeout(() => {
+          setScoreBump(false);
+          bumpTimeoutRef.current = null;
+        }, 180);
+
+        const {theme: nextTheme, index: nextIdx} = getThemeForScore(nextScore);
+        const themeChanged = nextIdx > activeThemeIdxRef.current;
+        if (themeChanged) {
+          activeThemeIdxRef.current = nextIdx;
+          themeFromRef.current = blendedThemeRef.current;
+          themeToRef.current = nextTheme;
+          themeFadeProgressRef.current = 0;
+          showThemeBanner(nextTheme);
+          gameAudio.playPowerupChime();
+        } else {
+          gameAudio.playCoinPickup(nextScore % GAME_CONFIG.foodPerTheme);
+        }
+
+        setStats((prev) => {
+          const next: RunStats = {
+            ...prev,
+            totalFood: prev.totalFood + 1,
+            highestThemeIndex: Math.max(prev.highestThemeIndex, nextIdx),
+          };
+          safeWriteStorage(STORAGE_KEYS.stats, next);
+          return next;
+        });
+
+        triggerHaptic(12);
+
+        const pad = 28;
+        const cellSize = (canvasWidth - pad * 2) / gridSize;
+        spawnBurst(eatenFood.x, eatenFood.y, blendedThemeRef.current.food, 12);
+        popupsRef.current.push({
+          x: pad + (eatenFood.x + 0.5) * cellSize,
+          y: pad + (eatenFood.y + 0.3) * cellSize,
+          text: '+1',
+          color: nextTheme.textPrimary,
+          life: 0,
+          maxLife: 0.65,
+        });
+
+        const nextLevel = nextIdx + 1;
+
+        if (stepRes.outcome === 'victory') {
+          spawnBurst(
+            stepRes.nextSnake[0].x,
+            stepRes.nextSnake[0].y,
+            nextTheme.accent,
+            28,
+          );
+          setGameState({
+            status: 'VICTORY',
+            score: nextScore,
+            level: nextLevel,
+          });
+          tickAccumMsRef.current = 0;
+          break;
+        } else {
+          if (stepRes.nextFood) {
+            foodRef.current = stepRes.nextFood;
+          }
+          setGameState((prev) => ({
+            ...prev,
+            score: nextScore,
+            level: nextLevel,
+          }));
+        }
+      }
+    }
+  };
+
+  // --- CANVAS RENDERER ---
+  const draw = (ctx: CanvasRenderingContext2D) => {
+    prepareCanvas(ctx, canvasWidth, canvasHeight);
+    const theme = blendedThemeRef.current;
+    const pad = 28;
+    const boardSize = canvasWidth - pad * 2;
+    const cellSize = boardSize / gridSize;
+    const reduced = prefersReducedMotion();
+
+    ctx.fillStyle = theme.bg;
+    ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+    ctx.save();
+
+    if (shakeTimerRef.current > 0 && !reduced) {
+      const mag = (shakeTimerRef.current / 0.32) * 8;
+      const sx = (Math.random() - 0.5) * 2 * mag;
+      const sy = (Math.random() - 0.5) * 2 * mag;
+      ctx.translate(sx, sy);
+    }
+
+    // Fast crisp outer depth ring (zero CPU Gaussian blur overhead)
+    ctx.save();
+    drawRoundedRectPath(ctx, pad - 3, pad + 3, boardSize + 6, boardSize + 4, 21);
+    ctx.fillStyle = theme.isDark
+      ? 'rgba(0, 0, 0, 0.35)'
+      : 'rgba(15, 23, 42, 0.09)';
+    ctx.fill();
+    ctx.restore();
+
+    drawRoundedRectPath(ctx, pad, pad, boardSize, boardSize, 18);
+    ctx.fillStyle = theme.boardBg;
+    ctx.fill();
+
+    ctx.save();
+    drawRoundedRectPath(ctx, pad, pad, boardSize, boardSize, 18);
+    ctx.clip();
+
+    // Subtle Grid Lines
+    ctx.strokeStyle = theme.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 1; i < gridSize; i += 1) {
+      const pos = Math.round(pad + i * cellSize) + 0.5;
+      ctx.moveTo(pos, pad);
+      ctx.lineTo(pos, pad + boardSize);
+      ctx.moveTo(pad, pos);
+      ctx.lineTo(pad + boardSize, pos);
+    }
+    ctx.stroke();
+
+    // Food Orb with glow, leaf, and non-color sparkle cue
+    const food = foodRef.current;
+    if (food) {
+      const fx = pad + (food.x + 0.5) * cellSize;
+      const fy = pad + (food.y + 0.5) * cellSize;
+      const pulse = reduced
+        ? 1
+        : 1 + 0.08 * Math.sin(elapsedTimeRef.current * 5.2);
+      const baseR = Math.max(4, cellSize * 0.34 * pulse);
+
+      const glowR = Math.max(0, baseR * 1.9);
+      const glowGrad = ctx.createRadialGradient(
+        fx,
+        fy,
+        Math.max(0, baseR * 0.2),
+        fx,
+        fy,
+        glowR,
+      );
+      glowGrad.addColorStop(0, theme.foodGlow);
+      glowGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = glowGrad;
+      ctx.beginPath();
+      ctx.arc(fx, fy, glowR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = theme.food;
+      ctx.beginPath();
+      ctx.arc(fx, fy, baseR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = theme.snakeOutline;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.beginPath();
+      ctx.arc(
+        fx - baseR * 0.32,
+        fy - baseR * 0.32,
+        Math.max(1, baseR * 0.24),
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(fx + baseR * 0.2, fy - baseR * 0.78);
+      ctx.rotate(-0.45);
+      ctx.fillStyle = theme.foodLeaf;
+      ctx.beginPath();
+      ctx.ellipse(
+        0,
+        0,
+        Math.max(1, baseR * 0.38),
+        Math.max(1, baseR * 0.2),
+        0,
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+      ctx.restore();
+
+      if (!reduced) {
+        const sparkAngle = elapsedTimeRef.current * 2.2;
+        const sx = fx + baseR * 0.92 * Math.cos(sparkAngle);
+        const sy = fy + baseR * 0.92 * Math.sin(sparkAngle);
+        ctx.strokeStyle = theme.textPrimary;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(sx - 3.5, sy);
+        ctx.lineTo(sx + 3.5, sy);
+        ctx.moveTo(sx, sy - 3.5);
+        ctx.lineTo(sx, sy + 3.5);
+        ctx.stroke();
+      }
+    }
+
+    // Interpolated Vector Serpent
+    const snake = snakeRef.current;
+    const prevSnake = prevSnakeRef.current;
+    if (snake.length > 0) {
+      const canInterp =
+        gameStateRef.current.status === 'PLAYING' &&
+        !isGameMenuOpenRef.current &&
+        !isHowToPlayOpenRef.current &&
+        !isSettingsOpenRef.current &&
+        dyingTimerRef.current <= 0 &&
+        launchGraceRef.current <= 0 &&
+        prevSnake.length > 0;
+
+      const t = canInterp
+        ? clamp(
+            tickAccumMsRef.current / Math.max(1, currentTickMsRef.current),
+            0,
+            1,
+          )
+        : 1;
+
+      const pts: {x: number; y: number}[] = [];
+      for (let i = 0; i < snake.length; i += 1) {
+        const curr = snake[i];
+        const prev = prevSnake[Math.min(i, prevSnake.length - 1)] ?? curr;
+        const ix = prev.x + (curr.x - prev.x) * t;
+        const iy = prev.y + (curr.y - prev.y) * t;
+        pts.push({
+          x: pad + (ix + 0.5) * cellSize,
+          y: pad + (iy + 0.5) * cellSize,
+        });
+      }
+
+      if (pts.length > 1) {
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = theme.snakeOutline;
+        ctx.lineWidth = cellSize * 0.82;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i += 1) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = theme.snakeBody;
+        ctx.lineWidth = cellSize * 0.68;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i += 1) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+        ctx.stroke();
+
+        for (let i = pts.length - 1; i >= 1; i -= 1) {
+          const taper =
+            i >= pts.length - 2 ? 0.72 + (pts.length - 1 - i) * 0.14 : 1;
+          const segR = Math.max(2, cellSize * 0.24 * taper);
+          ctx.fillStyle = i % 2 === 0 ? theme.snakeHead : theme.snakeBody;
+          ctx.globalAlpha = 0.35;
+          ctx.beginPath();
+          ctx.arc(pts[i].x, pts[i].y, segR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      const headPt = pts[0];
+      const headAngle = DIR_ANGLE[dirRef.current];
+      const foodPxX = pad + (food.x + 0.5) * cellSize;
+      const foodPxY = pad + (food.y + 0.5) * cellSize;
+      const lookAngle = Math.atan2(foodPxY - headPt.y, foodPxX - headPt.x);
+
+      ctx.save();
+      ctx.translate(headPt.x, headPt.y);
+      ctx.rotate(headAngle);
+
+      const hw = cellSize * 0.92;
+      const hh = cellSize * 0.86;
+      drawRoundedRectPath(ctx, -hw / 2, -hh / 2, hw, hh, hh * 0.44);
+      ctx.fillStyle = theme.snakeHead;
+      ctx.fill();
+      ctx.strokeStyle = theme.snakeOutline;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      const eyeOffsetX = hw * 0.16;
+      const eyeOffsetY = hh * 0.24;
+      const eyeRadius = Math.max(2, cellSize * 0.14);
+      const pupilRadius = Math.max(1.2, eyeRadius * 0.55);
+
+      const localLookAngle = lookAngle - headAngle;
+      const pupilShift = eyeRadius * 0.32;
+      const px = Math.cos(localLookAngle) * pupilShift;
+      const py = Math.sin(localLookAngle) * pupilShift;
+
+      for (const side of [-1, 1]) {
+        ctx.fillStyle = theme.snakeEye;
+        ctx.beginPath();
+        ctx.arc(eyeOffsetX, side * eyeOffsetY, eyeRadius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = theme.snakeOutline;
+        ctx.beginPath();
+        ctx.arc(
+          eyeOffsetX + px,
+          side * eyeOffsetY + py,
+          pupilRadius,
+          0,
+          Math.PI * 2,
+        );
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // Particles & Floating Popups
+    for (let i = 0; i < particlesRef.current.length; i += 1) {
+      const p = particlesRef.current[i];
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.alpha);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, Math.max(0, p.radius), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    for (let i = 0; i < popupsRef.current.length; i += 1) {
+      const pop = popupsRef.current[i];
+      const alpha = 1 - pop.life / pop.maxLife;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, alpha);
+      ctx.font = `800 ${Math.round(cellSize * 0.58)}px 'Outfit', sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = pop.color;
+      ctx.fillText(pop.text, pop.x, pop.y);
+      ctx.restore();
+    }
+
+    if (crashFlashRef.current > 0) {
+      ctx.fillStyle = `rgba(239, 68, 68, ${(crashFlashRef.current * 0.28).toFixed(3)})`;
+      ctx.fillRect(pad, pad, boardSize, boardSize);
+    }
+
+    ctx.restore(); // End board clip
+
+    drawRoundedRectPath(ctx, pad, pad, boardSize, boardSize, 18);
+    ctx.strokeStyle = theme.boardBorder;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    ctx.restore(); // End shake
+  };
+
+  // --- 60FPS GAME LOOP (Mounted once, zero React re-render teardown) ---
+  const updateRef = useRef(update);
+  const drawRef = useRef(draw);
+  updateRef.current = update;
+  drawRef.current = draw;
+
+  useEffect(() => {
+    let raf = 0;
+    let lastTime = performance.now();
+    const loop = (now: number) => {
+      const rawDt = Math.max(0, (now - lastTime) / 1000);
+      lastTime = now;
+      const dt = Math.min(rawDt, 0.05);
+      updateRef.current(dt);
+      const ctx = canvasRef.current?.getContext('2d');
+      if (ctx) drawRef.current(ctx);
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  const currentThemeData = getThemeForScore(gameState.score);
+  const activeTheme = currentThemeData.theme;
+
+  const toggleSfx = () => {
+    gameAudio.unlock();
+    const nextMuted = gameAudio.toggleMute();
+    setSfxMuted(nextMuted);
+    safeWriteStorage(STORAGE_KEYS.sfxMuted, nextMuted);
+    if (!nextMuted) gameAudio.playCrispClick();
+  };
+
+  const toggleMusic = () => {
+    gameAudio.unlock();
+    const nextMuted = !musicMuted;
+    setMusicMuted(nextMuted);
+    gameAudio.setMusicMuted(nextMuted);
+    safeWriteStorage(STORAGE_KEYS.musicMuted, nextMuted);
+    gameAudio.playCrispClick();
+  };
+
+  const toggleVibration = () => {
+    const next = !vibrationEnabled;
+    setVibrationEnabled(next);
+    safeWriteStorage(STORAGE_KEYS.vibrationEnabled, next);
+    gameAudio.playCrispClick();
+    if (next) triggerHaptic(15);
+  };
+
+  const toggleDpad = () => {
+    const next = !dpadEnabled;
+    setDpadEnabled(next);
+    safeWriteStorage(STORAGE_KEYS.dpadEnabled, next);
+    gameAudio.playCrispClick();
+  };
+
+  const toggleAssist = () => {
+    const next = !assistOn;
+    setAssistOn(next);
+    safeWriteStorage(STORAGE_KEYS.assistEnabled, next);
+    gameAudio.playCrispClick();
+  };
+
+  const selectDifficulty = (tier: DifficultyTier) => {
+    setDifficulty(tier);
+    safeWriteStorage(STORAGE_KEYS.difficulty, tier);
+    gameAudio.playCrispClick();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 overflow-hidden touch-none flex flex-col select-none transition-colors duration-500"
+      style={{
+        backgroundColor: activeTheme.bg,
+        color: activeTheme.textPrimary,
+        fontFamily: getConfig('fontFamily'),
+        paddingTop: 'env(safe-area-inset-top, 0px)',
+        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+      }}>
+      <GameHud
+        score={gameState.score}
+        bestScore={bestScore}
+        snakeLength={snakeLengthUi}
+        totalCells={totalCells}
+        theme={activeTheme}
+        difficulty={difficulty}
+        scoreBump={scoreBump}
+        onOpenMenu={() => {
+          gameAudio.playCrispClick();
+          setIsGameMenuOpen(true);
+        }}
+      />
+
+      {/* Playable Square Canvas Area */}
+      <main
+        className="flex-1 w-full min-h-0 relative flex items-center justify-center p-1.5 sm:p-3"
+        style={{containerType: 'size'}}>
+        <canvas
+          ref={canvasRef}
+          data-testid="game-canvas"
+          width={canvasWidth}
+          height={canvasHeight}
+          style={{
+            width: 'min(100cqw, 100cqh)',
+            height: 'min(100cqw, 100cqh)',
+          }}
+          className="block rounded-2xl touch-none"
+        />
+
+        {/* Non-blocking Theme Shift Toast */}
+        {themeToast && gameState.status === 'PLAYING' && (
+          <div
+            role="status"
+            className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-xl shadow-lg border font-extrabold text-xs sm:text-sm tracking-wide flex items-center gap-1.5 whitespace-nowrap"
+            style={{
+              backgroundColor: themeToast.accent,
+              color: themeToast.accentText,
+              borderColor: 'rgba(255,255,255,0.35)',
+            }}>
+            <Sparkles size={15} />
+            <span>NEW WORLD: {themeToast.name.toUpperCase()}</span>
+          </div>
+        )}
+
+        {/* Non-blocking Post-Start READY Prompt (positioned above center so snake stays visible) */}
+        {gameState.status === 'PLAYING' &&
+          launchGraceRef.current > 0 &&
+          !isGameMenuOpen && (
+            <div className="pointer-events-none absolute inset-x-0 top-6 sm:top-8 z-20 flex justify-center">
+              <div
+                className="px-4 py-2 rounded-xl border-2 shadow-xl font-extrabold text-xs sm:text-sm tracking-wider uppercase"
+                style={{
+                  backgroundColor: activeTheme.accent,
+                  color: activeTheme.accentText,
+                  borderColor: activeTheme.boardBorder,
+                }}>
+                {isTouchDevice || dpadEnabled
+                  ? 'Swipe or Tap Pad to Steer'
+                  : 'Ready · Arrows or WASD'}
+              </div>
+            </div>
+          )}
+      </main>
+
+      {/* Optional Mobile Touch Pad cleanly below the board */}
+      {dpadEnabled && gameState.status === 'PLAYING' && (
+        <TouchDpad theme={activeTheme} onSteer={queueDirection} />
+      )}
+
+      {/* START / TITLE SCREEN */}
+      {gameState.status === 'START' && (
+        <StartOverlay
+          bestScore={bestScore}
+          difficulty={difficulty}
+          stats={stats}
+          onStart={startRun}
+          onOpenSettings={() => {
+            gameAudio.playCrispClick();
+            setIsSettingsOpen(true);
+          }}
+          onOpenHowToPlay={() => {
+            gameAudio.playCrispClick();
+            setIsHowToPlayOpen(true);
+          }}
+        />
+      )}
+
+      {/* PAUSE / GAME MENU */}
+      {isGameMenuOpen && (
+        <PauseMenuOverlay
+          sfxMuted={sfxMuted}
+          musicMuted={musicMuted}
+          assistOn={assistOn}
+          onResume={() => {
+            gameAudio.playCrispClick();
+            setIsGameMenuOpen(false);
+          }}
+          onRestart={startRun}
+          onQuitToMenu={quitToMenu}
+          onToggleSfx={toggleSfx}
+          onToggleMusic={toggleMusic}
+          onToggleAssist={toggleAssist}
+          onOpenSettings={() => {
+            gameAudio.playCrispClick();
+            setIsSettingsOpen(true);
+          }}
+          onOpenHowToPlay={() => {
+            gameAudio.playCrispClick();
+            setIsHowToPlayOpen(true);
+          }}
+        />
+      )}
+
+      {/* SETTINGS MODAL */}
+      {isSettingsOpen && (
+        <SettingsOverlay
+          difficulty={difficulty}
+          sfxMuted={sfxMuted}
+          musicMuted={musicMuted}
+          vibrationEnabled={vibrationEnabled}
+          dpadEnabled={dpadEnabled}
+          assistOn={assistOn}
+          onSelectDifficulty={selectDifficulty}
+          onToggleSfx={toggleSfx}
+          onToggleMusic={toggleMusic}
+          onToggleVibration={toggleVibration}
+          onToggleDpad={toggleDpad}
+          onToggleAssist={toggleAssist}
+          onClose={() => {
+            gameAudio.playCrispClick();
+            setIsSettingsOpen(false);
+          }}
+        />
+      )}
+
+      {/* HOW TO PLAY MODAL */}
+      {isHowToPlayOpen && (
+        <HowToPlayOverlay
+          onClose={() => {
+            gameAudio.playCrispClick();
+            setIsHowToPlayOpen(false);
+          }}
+        />
+      )}
+
+      {/* GAME OVER / VICTORY MODAL */}
+      {(gameState.status === 'GAME_OVER' || gameState.status === 'VICTORY') && (
+        <EndGameOverlay
+          status={gameState.status}
+          score={gameState.score}
+          bestScore={bestScore}
+          snakeLength={snakeLengthUi}
+          totalCells={totalCells}
+          activeTheme={activeTheme}
+          newBestRun={newBestRun}
+          onPlayAgain={startRun}
+          onMainMenu={quitToMenu}
+        />
+      )}
+
+      {/* OFFLINE MODE & WI-FI AUTO-UPDATE BANNER */}
+      <ConnectivityBanner />
+    </div>
+  );
+}

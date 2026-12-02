@@ -1,0 +1,355 @@
+import {
+  CHROMA_THEMES,
+  ChromaTheme,
+  DifficultyTier,
+  GAME_CONFIG,
+} from './constants';
+
+export type Direction = 'up' | 'down' | 'left' | 'right';
+
+export interface GridPoint {
+  x: number;
+  y: number;
+}
+
+export interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  color: string;
+  alpha: number;
+  life: number;
+  maxLife: number;
+}
+
+export interface FloatingPopup {
+  x: number;
+  y: number;
+  text: string;
+  color: string;
+  life: number;
+  maxLife: number;
+}
+
+export interface RunStats {
+  gamesPlayed: number;
+  totalFood: number;
+  highestThemeIndex: number;
+}
+
+export const DIR_DELTA: Record<Direction, GridPoint> = {
+  up: {x: 0, y: -1},
+  down: {x: 0, y: 1},
+  left: {x: -1, y: 0},
+  right: {x: 1, y: 0},
+};
+
+export const OPPOSITE_DIR: Record<Direction, Direction> = {
+  up: 'down',
+  down: 'up',
+  left: 'right',
+  right: 'left',
+};
+
+export const DIR_ANGLE: Record<Direction, number> = {
+  right: 0,
+  down: Math.PI / 2,
+  left: Math.PI,
+  up: -Math.PI / 2,
+};
+
+export function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+export function computeTickMs(
+  difficulty: DifficultyTier,
+  score: number,
+  assistOn: boolean,
+): number {
+  const safeScore = Math.max(0, score);
+  const scalePerFood = GAME_CONFIG.speedScalePerFoodMs;
+
+  let base = GAME_CONFIG.normalBaseTickMs;
+  let minTick = GAME_CONFIG.normalMinTickMs;
+  let speedFactor = 1;
+
+  if (difficulty === 'easy') {
+    base = GAME_CONFIG.normalBaseTickMs + 35;
+    minTick = GAME_CONFIG.normalMinTickMs + 25;
+    speedFactor = 0.75;
+  } else if (difficulty === 'hard') {
+    base = GAME_CONFIG.normalBaseTickMs - 25;
+    minTick = GAME_CONFIG.normalMinTickMs - 18;
+    speedFactor = 1.25;
+  }
+
+  let tick = Math.max(minTick, base - safeScore * scalePerFood * speedFactor);
+  if (assistOn) {
+    tick *= 1.18;
+  }
+  return Math.round(tick);
+}
+
+export function getThemeForScore(score: number): {
+  theme: ChromaTheme;
+  index: number;
+} {
+  const perTheme = Math.max(1, GAME_CONFIG.foodPerTheme);
+  const safeScore = Math.max(0, Math.floor(score));
+  const index = Math.min(
+    CHROMA_THEMES.length - 1,
+    Math.floor(safeScore / perTheme),
+  );
+  return {
+    theme: CHROMA_THEMES[index],
+    index,
+  };
+}
+
+function parseHexColor(hex: string): [number, number, number] | null {
+  const clean = hex.trim();
+  if (!clean.startsWith('#')) return null;
+  const raw = clean.slice(1);
+  if (raw.length === 3) {
+    const r = parseInt(raw[0] + raw[0], 16);
+    const g = parseInt(raw[1] + raw[1], 16);
+    const b = parseInt(raw[2] + raw[2], 16);
+    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+    return [r, g, b];
+  }
+  if (raw.length === 6) {
+    const r = parseInt(raw.slice(0, 2), 16);
+    const g = parseInt(raw.slice(2, 4), 16);
+    const b = parseInt(raw.slice(4, 6), 16);
+    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+    return [r, g, b];
+  }
+  return null;
+}
+
+function lerpHex(from: string, to: string, t: number): string {
+  const a = parseHexColor(from);
+  const b = parseHexColor(to);
+  if (!a || !b) return t >= 0.5 ? to : from;
+  const clamped = clamp(t, 0, 1);
+  const r = Math.round(a[0] + (b[0] - a[0]) * clamped);
+  const g = Math.round(a[1] + (b[1] - a[1]) * clamped);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * clamped);
+  return `#${((1 << 24) + (r << 16) + (g << 8) + bl).toString(16).slice(1)}`;
+}
+
+export function interpolateTheme(
+  from: ChromaTheme,
+  to: ChromaTheme,
+  t: number,
+): ChromaTheme {
+  const p = clamp(t, 0, 1);
+  if (p <= 0) return from;
+  if (p >= 1) return to;
+
+  return {
+    id: p >= 0.5 ? to.id : from.id,
+    name: p >= 0.5 ? to.name : from.name,
+    minScore: p >= 0.5 ? to.minScore : from.minScore,
+    isDark: p >= 0.5 ? to.isDark : from.isDark,
+    bg: lerpHex(from.bg, to.bg, p),
+    boardBg: lerpHex(from.boardBg, to.boardBg, p),
+    boardBorder: lerpHex(from.boardBorder, to.boardBorder, p),
+    gridLine: lerpHex(from.gridLine, to.gridLine, p),
+    snakeHead: lerpHex(from.snakeHead, to.snakeHead, p),
+    snakeBody: lerpHex(from.snakeBody, to.snakeBody, p),
+    snakeOutline: lerpHex(from.snakeOutline, to.snakeOutline, p),
+    snakeEye: lerpHex(from.snakeEye, to.snakeEye, p),
+    food: lerpHex(from.food, to.food, p),
+    foodGlow: p >= 0.5 ? to.foodGlow : from.foodGlow,
+    foodLeaf: lerpHex(from.foodLeaf, to.foodLeaf, p),
+    accent: lerpHex(from.accent, to.accent, p),
+    accentText: lerpHex(from.accentText, to.accentText, p),
+    textPrimary: lerpHex(from.textPrimary, to.textPrimary, p),
+    textSecondary: lerpHex(from.textSecondary, to.textSecondary, p),
+    surfaceBg: lerpHex(from.surfaceBg, to.surfaceBg, p),
+    surfaceBorder: lerpHex(from.surfaceBorder, to.surfaceBorder, p),
+  };
+}
+
+export function spawnFoodCell(
+  snake: GridPoint[],
+  gridSize: number,
+  rng: () => number = Math.random,
+): GridPoint | null {
+  const occupied = new Set<string>();
+  for (let i = 0; i < snake.length; i += 1) {
+    occupied.add(`${snake[i].x},${snake[i].y}`);
+  }
+
+  const emptyCells: GridPoint[] = [];
+  for (let y = 0; y < gridSize; y += 1) {
+    for (let x = 0; x < gridSize; x += 1) {
+      if (!occupied.has(`${x},${y}`)) {
+        emptyCells.push({x, y});
+      }
+    }
+  }
+
+  if (emptyCells.length === 0) return null;
+  const idx = Math.min(
+    emptyCells.length - 1,
+    Math.max(0, Math.floor(rng() * emptyCells.length)),
+  );
+  return emptyCells[idx];
+}
+
+export function enqueueDirection(
+  queue: Direction[],
+  currentDir: Direction,
+  nextDir: Direction,
+  maxQueue = 2,
+): Direction[] {
+  const refDir = queue.length > 0 ? queue[queue.length - 1] : currentDir;
+  if (nextDir === refDir || OPPOSITE_DIR[nextDir] === refDir) {
+    return queue;
+  }
+  if (queue.length >= maxQueue) {
+    return queue;
+  }
+  return [...queue, nextDir];
+}
+
+export interface TickStepOutcome {
+  outcome: 'moved' | 'ate' | 'collision' | 'victory';
+  nextSnake: GridPoint[];
+  nextDir: Direction;
+  remainingQueue: Direction[];
+  nextFood: GridPoint | null;
+  reason?: 'wall' | 'self';
+}
+
+export function stepSnakeTick(
+  snake: GridPoint[],
+  currentDir: Direction,
+  turnQueue: Direction[],
+  food: GridPoint,
+  gridSize: number,
+  rng: () => number = Math.random,
+): TickStepOutcome {
+  if (snake.length === 0) {
+    return {
+      outcome: 'collision',
+      nextSnake: snake,
+      nextDir: currentDir,
+      remainingQueue: [],
+      nextFood: food,
+      reason: 'wall',
+    };
+  }
+
+  let nextDir = currentDir;
+  const remainingQueue = [...turnQueue];
+  if (remainingQueue.length > 0) {
+    const candidate = remainingQueue.shift()!;
+    if (OPPOSITE_DIR[candidate] !== currentDir) {
+      nextDir = candidate;
+    }
+  }
+
+  const delta = DIR_DELTA[nextDir];
+  const head = snake[0];
+  const nextHead: GridPoint = {
+    x: head.x + delta.x,
+    y: head.y + delta.y,
+  };
+
+  const willEat = nextHead.x === food.x && nextHead.y === food.y;
+
+  const hitsWall =
+    nextHead.x < 0 ||
+    nextHead.x >= gridSize ||
+    nextHead.y < 0 ||
+    nextHead.y >= gridSize;
+
+  if (hitsWall) {
+    return {
+      outcome: 'collision',
+      nextSnake: snake,
+      nextDir,
+      remainingQueue,
+      nextFood: food,
+      reason: 'wall',
+    };
+  }
+
+  // Tail moves out of the last cell on the same tick unless eating
+  const bodyLimit = willEat ? snake.length : snake.length - 1;
+  for (let i = 0; i < bodyLimit; i += 1) {
+    if (snake[i].x === nextHead.x && snake[i].y === nextHead.y) {
+      return {
+        outcome: 'collision',
+        nextSnake: snake,
+        nextDir,
+        remainingQueue,
+        nextFood: food,
+        reason: 'self',
+      };
+    }
+  }
+
+  const nextSnake = [nextHead, ...snake];
+  if (!willEat) {
+    nextSnake.pop();
+    return {
+      outcome: 'moved',
+      nextSnake,
+      nextDir,
+      remainingQueue,
+      nextFood: food,
+    };
+  }
+
+  const totalCells = gridSize * gridSize;
+  if (nextSnake.length >= totalCells) {
+    return {
+      outcome: 'victory',
+      nextSnake,
+      nextDir,
+      remainingQueue,
+      nextFood: null,
+    };
+  }
+
+  const nextFood = spawnFoodCell(nextSnake, gridSize, rng);
+  return {
+    outcome: nextFood ? 'ate' : 'victory',
+    nextSnake,
+    nextDir,
+    remainingQueue,
+    nextFood,
+  };
+}
+
+export function safeReadStorage<T>(key: string, fallback: T): T {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback;
+    const raw = window.localStorage.getItem(key);
+    if (raw === null) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function safeWriteStorage<T>(key: string, value: T): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
+
+export function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
