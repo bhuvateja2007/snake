@@ -243,6 +243,198 @@ export function enqueueDirection(
   return [...queue, nextDir];
 }
 
+export interface EnqueueTurnResult {
+  accepted: boolean;
+  nextQueue: Direction[];
+}
+
+export function tryEnqueueTurn(
+  queue: Direction[],
+  currentDir: Direction,
+  nextDir: Direction,
+  maxQueue = 2,
+): EnqueueTurnResult {
+  const refDir = queue.length > 0 ? queue[queue.length - 1] : currentDir;
+  if (OPPOSITE_DIR[nextDir] === refDir) {
+    return {accepted: false, nextQueue: queue};
+  }
+  if (nextDir === refDir) {
+    return {accepted: true, nextQueue: queue};
+  }
+  if (queue.length >= maxQueue) {
+    return {accepted: false, nextQueue: queue};
+  }
+  return {accepted: true, nextQueue: [...queue, nextDir]};
+}
+
+export type GestureChannel = 'touch' | 'pointer';
+
+export interface SwipeGestureState {
+  activeChannel: GestureChannel | null;
+  activeId: number | null;
+  anchorX: number;
+  anchorY: number;
+  lastGestureDir: Direction | null;
+}
+
+export interface SwipeGestureConfig {
+  thresholdPx: number;
+  turnThresholdPx: number;
+  dominanceRatio: number;
+  turnDominanceRatio: number;
+  continueResetPx: number;
+}
+
+export const DEFAULT_SWIPE_GESTURE_CONFIG: SwipeGestureConfig = {
+  thresholdPx: GAME_CONFIG.swipeThresholdPx,
+  turnThresholdPx: GAME_CONFIG.swipeTurnThresholdPx,
+  dominanceRatio: GAME_CONFIG.swipeDominanceRatio,
+  turnDominanceRatio: 1.3,
+  continueResetPx: 12,
+};
+
+export function createSwipeGestureState(): SwipeGestureState {
+  return {
+    activeChannel: null,
+    activeId: null,
+    anchorX: 0,
+    anchorY: 0,
+    lastGestureDir: null,
+  };
+}
+
+export function beginSwipeGesture(
+  state: SwipeGestureState,
+  channel: GestureChannel,
+  id: number,
+  x: number,
+  y: number,
+): SwipeGestureState {
+  // Strict multi-touch & cross-channel isolation: ignore secondary touches/pointers
+  if (state.activeChannel !== null) {
+    return state;
+  }
+  return {
+    activeChannel: channel,
+    activeId: id,
+    anchorX: x,
+    anchorY: y,
+    lastGestureDir: null,
+  };
+}
+
+export function advanceSwipeGesture(
+  state: SwipeGestureState,
+  channel: GestureChannel,
+  id: number,
+  cx: number,
+  cy: number,
+  acceptDirection: (dir: Direction) => boolean,
+  config: SwipeGestureConfig = DEFAULT_SWIPE_GESTURE_CONFIG,
+): SwipeGestureState {
+  if (state.activeChannel !== channel || state.activeId !== id) {
+    return state;
+  }
+
+  const dx = cx - state.anchorX;
+  const dy = cy - state.anchorY;
+
+  if (state.lastGestureDir === null) {
+    const dir = detectSwipeDirection(
+      dx,
+      dy,
+      config.thresholdPx,
+      config.dominanceRatio,
+    );
+    if (!dir) {
+      return state;
+    }
+    if (!acceptDirection(dir)) {
+      return state;
+    }
+    return {
+      ...state,
+      lastGestureDir: dir,
+      anchorX: cx,
+      anchorY: cy,
+    };
+  }
+
+  // Advance BOTH anchor coordinates together whenever progress clearly continues
+  // along lastGestureDir so natural thumb curvature never accumulates perpendicular drift.
+  let along = 0;
+  let perp = 0;
+  if (state.lastGestureDir === 'right') {
+    along = dx;
+    perp = Math.abs(dy);
+  } else if (state.lastGestureDir === 'left') {
+    along = -dx;
+    perp = Math.abs(dy);
+  } else if (state.lastGestureDir === 'down') {
+    along = dy;
+    perp = Math.abs(dx);
+  } else {
+    along = -dy;
+    perp = Math.abs(dx);
+  }
+
+  if (
+    along >= config.continueResetPx &&
+    along >= perp * config.dominanceRatio
+  ) {
+    return {
+      ...state,
+      anchorX: cx,
+      anchorY: cy,
+    };
+  }
+
+  const turnDir = detectSwipeDirection(
+    dx,
+    dy,
+    config.turnThresholdPx,
+    config.turnDominanceRatio,
+  );
+  if (turnDir && turnDir !== state.lastGestureDir) {
+    if (acceptDirection(turnDir)) {
+      return {
+        ...state,
+        lastGestureDir: turnDir,
+        anchorX: cx,
+        anchorY: cy,
+      };
+    }
+  }
+
+  return state;
+}
+
+export function endSwipeGesture(
+  state: SwipeGestureState,
+  channel: GestureChannel,
+  id: number,
+  acceptDirection?: (dir: Direction) => boolean,
+  endX?: number,
+  endY?: number,
+  config: SwipeGestureConfig = DEFAULT_SWIPE_GESTURE_CONFIG,
+): SwipeGestureState {
+  if (state.activeChannel !== channel || state.activeId !== id) {
+    return state;
+  }
+  if (acceptDirection && endX !== undefined && endY !== undefined) {
+    advanceSwipeGesture(
+      state,
+      channel,
+      id,
+      endX,
+      endY,
+      acceptDirection,
+      config,
+    );
+  }
+  return createSwipeGestureState();
+}
+
 export interface TickStepOutcome {
   outcome: 'moved' | 'ate' | 'collision' | 'victory';
   nextSnake: GridPoint[];

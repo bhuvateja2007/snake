@@ -10,13 +10,16 @@ import {
   StartOverlay,
 } from './components/GameOverlays';
 import {
+  advanceSwipeGesture,
+  beginSwipeGesture,
   CanvasPoint,
   clamp,
   computeSegmentNodeRadius,
   computeTickMs,
-  detectSwipeDirection,
+  createSwipeGestureState,
+  DEFAULT_SWIPE_GESTURE_CONFIG,
   Direction,
-  enqueueDirection,
+  endSwipeGesture,
   FloatingPopup,
   getThemeForScore,
   GridPoint,
@@ -31,6 +34,8 @@ import {
   safeWriteStorage,
   spawnFoodCell,
   stepSnakeTick,
+  SwipeGestureState,
+  tryEnqueueTurn,
 } from './game/chromaEngine';
 import {
   ChromaTheme,
@@ -213,6 +218,7 @@ export default function App() {
   const dirRef = useRef<Direction>('right');
   const prevDirRef = useRef<Direction>('right');
   const turnQueueRef = useRef<Direction[]>([]);
+  const gestureStateRef = useRef<SwipeGestureState>(createSwipeGestureState());
   const foodRef = useRef<GridPoint>({x: 14, y: 10});
   const tickAccumMsRef = useRef(0);
   const activeStepDurationMsRef = useRef(
@@ -326,6 +332,7 @@ export default function App() {
       dirRef.current = 'right';
       prevDirRef.current = 'right';
       turnQueueRef.current = [];
+      gestureStateRef.current = createSwipeGestureState();
       foodRef.current = spawnFoodCell(initialSnake, gridSize) ?? {
         x: Math.min(gridSize - 2, headX + 5),
         y: cy,
@@ -419,17 +426,17 @@ export default function App() {
       return false;
     }
 
-    gameAudio.unlock();
-
-    const refDir =
-      turnQueueRef.current.length > 0
-        ? turnQueueRef.current[turnQueueRef.current.length - 1]
-        : dirRef.current;
-
-    // Reject invalid 180-degree reversals against the active/last-queued direction
-    if (OPPOSITE_DIR[nextDir] === refDir) {
+    const result = tryEnqueueTurn(
+      turnQueueRef.current,
+      dirRef.current,
+      nextDir,
+      2,
+    );
+    if (!result.accepted) {
       return false;
     }
+
+    gameAudio.unlock();
 
     if (
       launchGraceRef.current > 0 &&
@@ -438,133 +445,121 @@ export default function App() {
       launchGraceRef.current = 0;
     }
 
-    if (nextDir === refDir) {
-      return true;
-    }
-
-    const updatedQueue = enqueueDirection(
-      turnQueueRef.current,
-      dirRef.current,
-      nextDir,
-      2,
-    );
-    if (updatedQueue === turnQueueRef.current) {
-      return false;
-    }
-    turnQueueRef.current = updatedQueue;
+    turnQueueRef.current = result.nextQueue;
     return true;
   }, []);
 
-  // Unified, rock-solid swipe-anywhere steering (Touch + Pointer fallback)
+  const isActivelySteering =
+    gameState.status === 'PLAYING' &&
+    !isGameMenuOpen &&
+    !isHowToPlayOpen &&
+    !isSettingsOpen;
+
   useEffect(() => {
-    let activeTouchId: number | null = null;
-    let activePointerId: number | null = null;
-    let anchorX = 0;
-    let anchorY = 0;
-    let lastGestureDir: Direction | null = null;
+    if (!isActivelySteering) {
+      gestureStateRef.current = createSwipeGestureState();
+    }
+  }, [isActivelySteering]);
+
+  // Unified, deterministic swipe-anywhere steering (Touch + Mouse/Pen fallback)
+  useEffect(() => {
+    const swipeConfig = {
+      ...DEFAULT_SWIPE_GESTURE_CONFIG,
+      thresholdPx: getConfig('swipeThresholdPx'),
+      turnThresholdPx: getConfig('swipeTurnThresholdPx'),
+      dominanceRatio: getConfig('swipeDominanceRatio'),
+    };
 
     const isInteractiveHudOrModal = (target: EventTarget | null) =>
       target instanceof Element &&
-      Boolean(target.closest('header, button, [role="dialog"]'));
+      Boolean(
+        target.closest('header, button, a, input, select, [role="dialog"]'),
+      );
 
     const canSteerNow = () =>
       gameStateRef.current.status === 'PLAYING' &&
       !isGameMenuOpenRef.current &&
       !isHowToPlayOpenRef.current &&
-      !isSettingsOpenRef.current;
-
-    const processSwipeMove = (cx: number, cy: number) => {
-      const dx = cx - anchorX;
-      const dy = cy - anchorY;
-
-      if (lastGestureDir === null) {
-        const dir = detectSwipeDirection(
-          dx,
-          dy,
-          getConfig('swipeThresholdPx'),
-          getConfig('swipeDominanceRatio'),
-        );
-        if (!dir) return;
-        const accepted = queueDirection(dir);
-        if (!accepted) return;
-        lastGestureDir = dir;
-        anchorX = cx;
-        anchorY = cy;
-        return;
-      }
-
-      // While continuing in the same direction, advance the anchor along that axis
-      // so a long stroke never accumulates stale delta that triggers false turns.
-      if (lastGestureDir === 'right' && dx > 0) {
-        anchorX = cx;
-      } else if (lastGestureDir === 'left' && dx < 0) {
-        anchorX = cx;
-      } else if (lastGestureDir === 'down' && dy > 0) {
-        anchorY = cy;
-      } else if (lastGestureDir === 'up' && dy < 0) {
-        anchorY = cy;
-      }
-
-      // Allow sharp intentional L-swipes (perpendicular turns) in one continuous gesture
-      const nextDx = cx - anchorX;
-      const nextDy = cy - anchorY;
-      const turnDir = detectSwipeDirection(
-        nextDx,
-        nextDy,
-        getConfig('swipeTurnThresholdPx'),
-        1.3,
-      );
-      if (
-        turnDir &&
-        turnDir !== lastGestureDir &&
-        OPPOSITE_DIR[turnDir] !== lastGestureDir
-      ) {
-        if (queueDirection(turnDir)) {
-          lastGestureDir = turnDir;
-          anchorX = cx;
-          anchorY = cy;
-        }
-      }
-    };
+      !isSettingsOpenRef.current &&
+      dyingTimerRef.current <= 0;
 
     const onTouchStart = (e: TouchEvent) => {
       if (!canSteerNow() || isInteractiveHudOrModal(e.target)) return;
-      // Prevent browser scrolling, bounce, and double-tap zoom inside gameplay
       if (e.cancelable) e.preventDefault();
-      if (activeTouchId !== null) return;
       const touch = e.changedTouches[0];
       if (!touch) return;
-      activeTouchId = touch.identifier;
-      activePointerId = null;
-      anchorX = touch.clientX;
-      anchorY = touch.clientY;
-      lastGestureDir = null;
+      gestureStateRef.current = beginSwipeGesture(
+        gestureStateRef.current,
+        'touch',
+        touch.identifier,
+        touch.clientX,
+        touch.clientY,
+      );
     };
 
     const onTouchMove = (e: TouchEvent) => {
-      if (!canSteerNow()) return;
+      if (!canSteerNow()) {
+        gestureStateRef.current = createSwipeGestureState();
+        return;
+      }
       if (e.cancelable && !isInteractiveHudOrModal(e.target)) {
         e.preventDefault();
       }
-      if (activeTouchId === null) return;
+      const activeId = gestureStateRef.current.activeId;
+      if (
+        gestureStateRef.current.activeChannel !== 'touch' ||
+        activeId === null
+      ) {
+        return;
+      }
       for (let i = 0; i < e.changedTouches.length; i += 1) {
         const touch = e.changedTouches[i];
-        if (touch.identifier === activeTouchId) {
-          processSwipeMove(touch.clientX, touch.clientY);
+        if (touch.identifier === activeId) {
+          gestureStateRef.current = advanceSwipeGesture(
+            gestureStateRef.current,
+            'touch',
+            touch.identifier,
+            touch.clientX,
+            touch.clientY,
+            queueDirection,
+            swipeConfig,
+          );
           break;
         }
       }
     };
 
     const onTouchEndOrCancel = (e: TouchEvent) => {
-      if (e.type === 'touchend' && canSteerNow()) {
+      const canSteer = canSteerNow();
+      if (e.type === 'touchend' && canSteer) {
         gameAudio.unlock();
       }
-      if (activeTouchId === null) return;
+      const activeId = gestureStateRef.current.activeId;
+      if (
+        gestureStateRef.current.activeChannel !== 'touch' ||
+        activeId === null
+      ) {
+        return;
+      }
       for (let i = 0; i < e.changedTouches.length; i += 1) {
-        if (e.changedTouches[i].identifier === activeTouchId) {
-          activeTouchId = null;
-          lastGestureDir = null;
+        const touch = e.changedTouches[i];
+        if (touch.identifier === activeId) {
+          gestureStateRef.current =
+            e.type === 'touchend' && canSteer
+              ? endSwipeGesture(
+                  gestureStateRef.current,
+                  'touch',
+                  touch.identifier,
+                  queueDirection,
+                  touch.clientX,
+                  touch.clientY,
+                  swipeConfig,
+                )
+              : endSwipeGesture(
+                  gestureStateRef.current,
+                  'touch',
+                  touch.identifier,
+                );
           break;
         }
       }
@@ -573,25 +568,54 @@ export default function App() {
     // Mouse / Pen drag fallback (touch handled strictly via TouchEvents above to prevent duplicates)
     const onPointerDown = (e: PointerEvent) => {
       if (e.pointerType === 'touch') return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       if (!canSteerNow() || isInteractiveHudOrModal(e.target)) return;
-      if (activePointerId !== null && !e.isPrimary) return;
-      activePointerId = e.pointerId;
-      anchorX = e.clientX;
-      anchorY = e.clientY;
-      lastGestureDir = null;
+      if (!e.isPrimary) return;
+      gestureStateRef.current = beginSwipeGesture(
+        gestureStateRef.current,
+        'pointer',
+        e.pointerId,
+        e.clientX,
+        e.clientY,
+      );
     };
 
     const onPointerMove = (e: PointerEvent) => {
       if (e.pointerType === 'touch') return;
-      if (e.pointerId !== activePointerId || !canSteerNow()) return;
-      processSwipeMove(e.clientX, e.clientY);
+      if (!canSteerNow()) {
+        gestureStateRef.current = createSwipeGestureState();
+        return;
+      }
+      gestureStateRef.current = advanceSwipeGesture(
+        gestureStateRef.current,
+        'pointer',
+        e.pointerId,
+        e.clientX,
+        e.clientY,
+        queueDirection,
+        swipeConfig,
+      );
     };
 
     const onPointerUpOrCancel = (e: PointerEvent) => {
-      if (e.pointerId === activePointerId) {
-        activePointerId = null;
-        lastGestureDir = null;
-      }
+      if (e.pointerType === 'touch') return;
+      const canSteer = canSteerNow();
+      gestureStateRef.current =
+        e.type === 'pointerup' && canSteer
+          ? endSwipeGesture(
+              gestureStateRef.current,
+              'pointer',
+              e.pointerId,
+              queueDirection,
+              e.clientX,
+              e.clientY,
+              swipeConfig,
+            )
+          : endSwipeGesture(gestureStateRef.current, 'pointer', e.pointerId);
+    };
+
+    const onWindowBlur = () => {
+      gestureStateRef.current = createSwipeGestureState();
     };
 
     window.addEventListener('touchstart', onTouchStart, {passive: false});
@@ -602,6 +626,7 @@ export default function App() {
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUpOrCancel);
     window.addEventListener('pointercancel', onPointerUpOrCancel);
+    window.addEventListener('blur', onWindowBlur);
 
     return () => {
       window.removeEventListener('touchstart', onTouchStart);
@@ -612,6 +637,7 @@ export default function App() {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUpOrCancel);
       window.removeEventListener('pointercancel', onPointerUpOrCancel);
+      window.removeEventListener('blur', onWindowBlur);
     };
   }, [queueDirection]);
 
