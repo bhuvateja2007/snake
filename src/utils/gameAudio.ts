@@ -8,6 +8,8 @@ class GameAudioEngine {
   private musicStep = 0;
   private isMusicPlaying = false;
 
+  private silentUnlocked = false;
+
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     const ua = (
@@ -16,6 +18,10 @@ class GameAudioEngine {
     if (ua && !ua.hasBeenActive && !this.ctx) {
       return null;
     }
+    if (this.ctx && (this.ctx.state as string) === 'closed') {
+      this.ctx = null;
+      this.silentUnlocked = false;
+    }
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
@@ -23,15 +29,33 @@ class GameAudioEngine {
           .webkitAudioContext;
       if (!AudioCtx) return null;
       this.ctx = new AudioCtx();
+      this.silentUnlocked = false;
     }
-    if (this.ctx.state === 'suspended') {
+    // iOS Safari can transition AudioContext to 'suspended' or 'interrupted' on app-switch
+    if ((this.ctx.state as string) !== 'running') {
       void this.ctx.resume().catch(() => {});
     }
     return this.ctx;
   }
 
   public unlock(): void {
-    this.ensureContext();
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    if ((ctx.state as string) !== 'running') {
+      void ctx.resume().catch(() => {});
+    }
+    if (!this.silentUnlocked) {
+      try {
+        const buffer = ctx.createBuffer(1, 1, 22050);
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+        source.start(0);
+        this.silentUnlocked = true;
+      } catch {
+        // Ignore if browser blocks buffer playback before gesture activation
+      }
+    }
   }
 
   public setMuted(muted: boolean): void {

@@ -51,7 +51,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           role="dialog"
           aria-modal="true"
           aria-labelledby="pwa-install-guide-title">
-          <div className="w-full max-w-sm rounded-2xl border border-slate-700 bg-slate-900 p-5 text-white shadow-2xl flex flex-col gap-3">
+          <div className="w-full max-w-sm max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain rounded-2xl border border-slate-700 bg-slate-900 p-5 text-white shadow-2xl flex flex-col gap-3">
             <div className="flex items-center justify-between">
               <h3
                 id="pwa-install-guide-title"

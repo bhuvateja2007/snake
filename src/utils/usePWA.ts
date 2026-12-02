@@ -94,7 +94,10 @@ export function useServiceWorkerUpdate() {
       return;
     }
 
+    let isMounted = true;
     let swReg: ServiceWorkerRegistration | undefined;
+    let pollIntervalId: number | null = null;
+    let listenersAttached = false;
 
     const triggerUpdateCheck = () => {
       if (navigator.onLine && swReg) {
@@ -102,23 +105,38 @@ export function useServiceWorkerUpdate() {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        triggerUpdateCheck();
+      }
+    };
+
+    const attachUpdateListeners = () => {
+      if (!isMounted || listenersAttached) return;
+      listenersAttached = true;
+      window.addEventListener('online', triggerUpdateCheck);
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      pollIntervalId = window.setInterval(triggerUpdateCheck, 20 * 60 * 1000);
+    };
+
     const updateSW = registerSW({
       immediate: true,
       onNeedRefresh() {
-        setUpdateAvailable(true);
+        if (isMounted) setUpdateAvailable(true);
+      },
+      onNeedReload() {
+        // Under registerType: 'autoUpdate', vite-plugin-pwa calls onNeedReload when
+        // a newly activated SW is ready; notify the user instead of force-reloading mid-run.
+        if (isMounted) setUpdateAvailable(true);
       },
       onOfflineReady() {
-        setOfflineReady(true);
+        if (isMounted) setOfflineReady(true);
       },
       onRegisteredSW(_swUrl, registration) {
         swReg = registration;
         // Check for fresh builds on Wi-Fi reconnect, tab focus, and every 20m
-        if (registration) {
-          window.addEventListener('online', triggerUpdateCheck);
-          document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) triggerUpdateCheck();
-          });
-          window.setInterval(triggerUpdateCheck, 20 * 60 * 1000);
+        if (registration && isMounted) {
+          attachUpdateListeners();
         }
       },
     });
@@ -126,16 +144,24 @@ export function useServiceWorkerUpdate() {
     setUpdateFn(() => updateSW);
 
     return () => {
-      window.removeEventListener('online', triggerUpdateCheck);
+      isMounted = false;
+      if (listenersAttached) {
+        window.removeEventListener('online', triggerUpdateCheck);
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+        if (pollIntervalId !== null) {
+          window.clearInterval(pollIntervalId);
+          pollIntervalId = null;
+        }
+        listenersAttached = false;
+      }
     };
   }, []);
 
   const applyUpdate = useCallback(async () => {
     if (updateFn) {
       await updateFn(true);
-    } else {
-      window.location.reload();
     }
+    window.location.reload();
   }, [updateFn]);
 
   return {

@@ -1,5 +1,4 @@
 import {
-  Gamepad2,
   HelpCircle,
   Home,
   Info,
@@ -46,7 +45,7 @@ export const StartOverlay: React.FC<StartOverlayProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="start-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 sm:p-6 gap-3.5 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 sm:p-6 gap-3.5 shadow-2xl">
         <div className="flex flex-col items-center gap-2">
           <ChromaEmblemIcon className="w-16 h-16 sm:w-20 sm:h-20 [@media(max-height:480px)]:hidden" />
           <h1
@@ -153,7 +152,7 @@ export const PauseMenuOverlay: React.FC<PauseMenuOverlayProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="pause-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 gap-3 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 gap-3 shadow-2xl">
         <h2
           id="pause-title"
           className="text-2xl sm:text-3xl font-extrabold tracking-tight text-center"
@@ -241,13 +240,11 @@ interface SettingsOverlayProps {
   sfxMuted: boolean;
   musicMuted: boolean;
   vibrationEnabled: boolean;
-  dpadEnabled: boolean;
   assistOn: boolean;
   onSelectDifficulty: (tier: DifficultyTier) => void;
   onToggleSfx: () => void;
   onToggleMusic: () => void;
   onToggleVibration: () => void;
-  onToggleDpad: () => void;
   onToggleAssist: () => void;
   onClose: () => void;
 }
@@ -257,13 +254,11 @@ export const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
   sfxMuted,
   musicMuted,
   vibrationEnabled,
-  dpadEnabled,
   assistOn,
   onSelectDifficulty,
   onToggleSfx,
   onToggleMusic,
   onToggleVibration,
-  onToggleDpad,
   onToggleAssist,
   onClose,
 }) => {
@@ -273,7 +268,7 @@ export const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 gap-3.5 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 gap-3.5 shadow-2xl">
         <h2
           id="settings-title"
           className="text-2xl font-extrabold text-center"
@@ -329,29 +324,16 @@ export const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
             </button>
             <button
               type="button"
-              onClick={onToggleDpad}
+              onClick={onToggleAssist}
               className={`min-h-[46px] border rounded-xl px-3 py-2 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 ${
-                dpadEnabled
-                  ? 'bg-sky-700 hover:bg-sky-600 border-sky-400 text-white'
+                assistOn
+                  ? 'bg-emerald-700 hover:bg-emerald-600 border-emerald-400 text-white'
                   : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-white'
               }`}>
-              <Gamepad2 size={15} />
-              <span>Touch Pad: {dpadEnabled ? 'On' : 'Off'}</span>
+              <Shield size={15} />
+              <span>Assist: {assistOn ? 'On' : 'Off'}</span>
             </button>
           </div>
-          <button
-            type="button"
-            onClick={onToggleAssist}
-            className={`w-full min-h-[46px] border rounded-xl px-3 py-2 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 ${
-              assistOn
-                ? 'bg-emerald-700 hover:bg-emerald-600 border-emerald-400 text-white'
-                : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-white'
-            }`}>
-            <Shield size={16} />
-            <span>
-              Crash Grace Assist: {assistOn ? 'On (1-tick warning)' : 'Off'}
-            </span>
-          </button>
         </div>
 
         <PWAInstallButton variant="full" />
@@ -380,7 +362,7 @@ export const HowToPlayOverlay: React.FC<HowToPlayOverlayProps> = ({onClose}) => 
       role="dialog"
       aria-modal="true"
       aria-labelledby="howto-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 gap-3.5 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 gap-3.5 shadow-2xl">
         <h2
           id="howto-title"
           className="text-2xl font-extrabold text-center"
@@ -391,8 +373,8 @@ export const HowToPlayOverlay: React.FC<HowToPlayOverlayProps> = ({onClose}) => 
         <div className="w-full bg-slate-800 border border-slate-700 rounded-xl p-3.5 text-xs sm:text-sm text-slate-200 space-y-2">
           <p>
             <strong className="text-amber-300">Steer:</strong> Use{' '}
-            <strong>Arrow Keys / WASD</strong>, <strong>Swipe anywhere</strong>{' '}
-            on the board, or enable the <strong>Touch Pad</strong> in Settings.
+            <strong>Arrow Keys / WASD</strong> on desktop or{' '}
+            <strong>Swipe anywhere</strong> across the screen on mobile.
           </p>
           <p>
             <strong className="text-amber-300">Score & Evolve:</strong> Eat fruit
@@ -475,7 +457,7 @@ export const EndGameOverlay: React.FC<EndGameOverlayProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="endgame-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 sm:p-6 gap-3.5 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 sm:p-6 gap-3.5 shadow-2xl">
         <div className="flex items-center gap-2.5">
           {(isVictory || newBestRun) && (
             <TrophySvgIcon className="w-8 h-8 shrink-0" />
@@ -516,11 +498,7 @@ export const EndGameOverlay: React.FC<EndGameOverlayProps> = ({
             <span className="text-[10px] uppercase text-slate-400 font-bold">
               World
             </span>
-            <span className="text-xs sm:text-sm font-extrabold text-white flex items-center gap-1 mt-1">
-              <span
-                className="w-2.5 h-2.5 rounded-full border border-white/40 shrink-0"
-                style={{backgroundColor: activeTheme.snakeHead}}
-              />
+            <span className="text-xs sm:text-sm font-extrabold text-white mt-1">
               {activeTheme.name}
             </span>
           </div>

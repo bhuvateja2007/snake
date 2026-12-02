@@ -72,25 +72,50 @@ export function computeTickMs(
   const safeScore = Math.max(0, score);
   const scalePerFood = GAME_CONFIG.speedScalePerFoodMs;
 
-  let base = GAME_CONFIG.normalBaseTickMs;
-  let minTick = GAME_CONFIG.normalMinTickMs;
-  let speedFactor = 1;
+  let base: number = GAME_CONFIG.normalBaseTickMs; // 160ms
+  let minTick: number = GAME_CONFIG.normalMinTickMs; // 105ms
+  let speedFactor = 1.0;
 
   if (difficulty === 'easy') {
-    base = GAME_CONFIG.normalBaseTickMs + 35;
-    minTick = GAME_CONFIG.normalMinTickMs + 25;
-    speedFactor = 0.75;
+    base = 210;
+    minTick = 145;
+    speedFactor = 0.9;
   } else if (difficulty === 'hard') {
-    base = GAME_CONFIG.normalBaseTickMs - 25;
-    minTick = GAME_CONFIG.normalMinTickMs - 18;
-    speedFactor = 1.25;
+    base = 120;
+    minTick = 80;
+    speedFactor = 1.1;
   }
 
   let tick = Math.max(minTick, base - safeScore * scalePerFood * speedFactor);
   if (assistOn) {
-    tick *= 1.18;
+    tick *= 1.15;
   }
   return Math.round(tick);
+}
+
+export function detectSwipeDirection(
+  dx: number,
+  dy: number,
+  thresholdPx: number = GAME_CONFIG.swipeThresholdPx,
+  dominanceRatio: number = GAME_CONFIG.swipeDominanceRatio,
+): Direction | null {
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  const major = Math.max(absX, absY);
+  const minor = Math.min(absX, absY);
+
+  if (major < thresholdPx) {
+    return null;
+  }
+  // Reject ambiguous near-45-degree diagonal finger drift until one axis dominates
+  if (minor > 0 && major < minor * dominanceRatio) {
+    return null;
+  }
+
+  if (absX > absY) {
+    return dx > 0 ? 'right' : 'left';
+  }
+  return dy > 0 ? 'down' : 'up';
 }
 
 export function getThemeForScore(score: number): {
@@ -352,4 +377,65 @@ export function safeWriteStorage<T>(key: string, value: T): void {
 export function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || !window.matchMedia) return false;
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+export interface CanvasPoint {
+  x: number;
+  y: number;
+}
+
+export function interpolateSnakePoints(
+  snake: GridPoint[],
+  prevSnake: GridPoint[],
+  t: number,
+  pad: number,
+  cellSize: number,
+): CanvasPoint[] {
+  const p = clamp(t, 0, 1);
+  const pts: CanvasPoint[] = [];
+  for (let i = 0; i < snake.length; i += 1) {
+    const curr = snake[i];
+    const prev =
+      prevSnake.length > 0
+        ? (prevSnake[Math.min(i, prevSnake.length - 1)] ?? curr)
+        : curr;
+    const ix = prev.x + (curr.x - prev.x) * p;
+    const iy = prev.y + (curr.y - prev.y) * p;
+    pts.push({
+      x: pad + (ix + 0.5) * cellSize,
+      y: pad + (iy + 0.5) * cellSize,
+    });
+  }
+  return pts;
+}
+
+export function interpolateHeadAngle(
+  prevDir: Direction,
+  currentDir: Direction,
+  t: number,
+): number {
+  const toAngle = DIR_ANGLE[currentDir];
+  if (prevDir === currentDir) {
+    return toAngle;
+  }
+  const fromAngle = DIR_ANGLE[prevDir];
+  const rawDiff = toAngle - fromAngle;
+  const twoPi = Math.PI * 2;
+  const shortestDiff =
+    (((rawDiff + Math.PI) % twoPi) + twoPi) % twoPi - Math.PI;
+  const u = clamp(t * 2.2, 0, 1);
+  const eased = u * u * (3 - 2 * u);
+  return fromAngle + shortestDiff * eased;
+}
+
+export function computeSegmentNodeRadius(
+  index: number,
+  totalSegments: number,
+  cellSize: number,
+): number {
+  const taper =
+    index >= totalSegments - 2
+      ? 0.72 + (totalSegments - 1 - index) * 0.14
+      : 1;
+  return Math.max(2, cellSize * 0.24 * taper);
 }

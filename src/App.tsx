@@ -9,16 +9,19 @@ import {
   SettingsOverlay,
   StartOverlay,
 } from './components/GameOverlays';
-import {TouchDpad} from './components/TouchDpad';
 import {
+  CanvasPoint,
   clamp,
+  computeSegmentNodeRadius,
   computeTickMs,
-  DIR_ANGLE,
+  detectSwipeDirection,
   Direction,
   enqueueDirection,
   FloatingPopup,
   getThemeForScore,
   GridPoint,
+  interpolateHeadAngle,
+  interpolateSnakePoints,
   interpolateTheme,
   OPPOSITE_DIR,
   Particle,
@@ -46,9 +49,14 @@ interface GameState {
   level: number;
 }
 
-const isCoarsePointer = (): boolean =>
-  typeof window !== 'undefined' &&
-  (window.matchMedia?.('(pointer: coarse)').matches ?? false);
+interface BurstRing {
+  x: number;
+  y: number;
+  maxRadius: number;
+  color: string;
+  life: number;
+  maxLife: number;
+}
 
 function prepareCanvas(
   ctx: CanvasRenderingContext2D,
@@ -87,12 +95,40 @@ function drawRoundedRectPath(
   ctx.closePath();
 }
 
+function traceSerpentSpine(
+  ctx: CanvasRenderingContext2D,
+  pts: CanvasPoint[],
+): void {
+  if (pts.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  if (pts.length === 2) {
+    ctx.lineTo(pts[1].x, pts[1].y);
+    return;
+  }
+  const firstMidX = (pts[0].x + pts[1].x) * 0.5;
+  const firstMidY = (pts[0].y + pts[1].y) * 0.5;
+  ctx.lineTo(firstMidX, firstMidY);
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const midX = (pts[i].x + pts[i + 1].x) * 0.5;
+    const midY = (pts[i].y + pts[i + 1].y) * 0.5;
+    ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+  }
+  const last = pts[pts.length - 1];
+  ctx.lineTo(last.x, last.y);
+}
+
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const boardCacheRef = useRef<{
+    canvas: HTMLCanvasElement;
+    key: string;
+  } | null>(null);
 
   const canvasWidth = getConfig('baseCanvasWidth');
   const canvasHeight = getConfig('baseCanvasHeight');
   const gridSize = getConfig('gridSize');
+  const boardPad = getConfig('boardPaddingPx');
   const totalCells = gridSize * gridSize;
 
   // --- PERSISTENT PREFERENCES & STATS ---
@@ -123,9 +159,6 @@ export default function App() {
     gameAudio.setMusicMuted(muted);
     return muted;
   });
-  const [dpadEnabled, setDpadEnabled] = useState<boolean>(() =>
-    Boolean(safeReadStorage(STORAGE_KEYS.dpadEnabled, isCoarsePointer())),
-  );
   const [assistOn, setAssistOn] = useState<boolean>(() =>
     Boolean(safeReadStorage(STORAGE_KEYS.assistEnabled, false)),
   );
@@ -155,7 +188,6 @@ export default function App() {
   const [snakeLengthUi, setSnakeLengthUi] = useState<number>(
     getConfig('initialSnakeLength'),
   );
-  const [isTouchDevice, setIsTouchDevice] = useState(isCoarsePointer);
 
   // Refs synced for 60fps loop
   const gameStateRef = useRef(gameState);
@@ -179,10 +211,13 @@ export default function App() {
   const snakeRef = useRef<GridPoint[]>([]);
   const prevSnakeRef = useRef<GridPoint[]>([]);
   const dirRef = useRef<Direction>('right');
+  const prevDirRef = useRef<Direction>('right');
   const turnQueueRef = useRef<Direction[]>([]);
   const foodRef = useRef<GridPoint>({x: 14, y: 10});
   const tickAccumMsRef = useRef(0);
-  const currentTickMsRef = useRef(120);
+  const activeStepDurationMsRef = useRef(
+    computeTickMs('normal', 0, false),
+  );
   const launchGraceRef = useRef(0);
   const dyingTimerRef = useRef(0);
   const shakeTimerRef = useRef(0);
@@ -200,22 +235,12 @@ export default function App() {
 
   // VFX refs
   const particlesRef = useRef<Particle[]>([]);
+  const ringsRef = useRef<BurstRing[]>([]);
   const popupsRef = useRef<FloatingPopup[]>([]);
   const toastTimeoutRef = useRef<number | null>(null);
   const bumpTimeoutRef = useRef<number | null>(null);
 
-  // Detect touch pointer dynamically
-  useEffect(() => {
-    const onPointerDown = (e: PointerEvent) => {
-      if (e.pointerType === 'touch' || e.pointerType === 'pen') {
-        setIsTouchDevice(true);
-      }
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, []);
-
-  // Sync document.body.dataset.state for predictable testing & state parity
+  // Sync document.body.dataset.state for predictable state parity
   useEffect(() => {
     let bodyState = 'title';
     if (gameState.status === 'START') {
@@ -299,13 +324,14 @@ export default function App() {
       snakeRef.current = initialSnake;
       prevSnakeRef.current = initialSnake.map((p) => ({...p}));
       dirRef.current = 'right';
+      prevDirRef.current = 'right';
       turnQueueRef.current = [];
       foodRef.current = spawnFoodCell(initialSnake, gridSize) ?? {
         x: Math.min(gridSize - 2, headX + 5),
         y: cy,
       };
       tickAccumMsRef.current = 0;
-      currentTickMsRef.current = computeTickMs(
+      activeStepDurationMsRef.current = computeTickMs(
         difficultyRef.current,
         scoreValue,
         assistOnRef.current,
@@ -315,6 +341,7 @@ export default function App() {
       crashFlashRef.current = 0;
       assistGraceUsedRef.current = false;
       particlesRef.current = [];
+      ringsRef.current = [];
       popupsRef.current = [];
       scoreRef.current = scoreValue;
       setSnakeLengthUi(initialSnake.length);
@@ -352,7 +379,6 @@ export default function App() {
     setGameState({status: 'PLAYING', score: 0, level: 1});
     gameAudio.playConfirmSelect();
 
-    // Update persistent games played count
     setStats((prev) => {
       const next = {...prev, gamesPlayed: prev.gamesPlayed + 1};
       safeWriteStorage(STORAGE_KEYS.stats, next);
@@ -371,7 +397,7 @@ export default function App() {
     gameAudio.playCrispClick();
   }, [clearRunTimers, seedBoardState]);
 
-  // Support ?autostart=1 or ?autoplay query parameter for instant play
+  // Support ?autostart=1 or ?autoplay query parameter
   const hasAutoplayedRef = useRef(false);
   useEffect(() => {
     if (hasAutoplayedRef.current) return;
@@ -382,7 +408,7 @@ export default function App() {
     }
   }, [startRun]);
 
-  const queueDirection = useCallback((nextDir: Direction) => {
+  const queueDirection = useCallback((nextDir: Direction): boolean => {
     if (
       gameStateRef.current.status !== 'PLAYING' ||
       isGameMenuOpenRef.current ||
@@ -390,10 +416,20 @@ export default function App() {
       isSettingsOpenRef.current ||
       dyingTimerRef.current > 0
     ) {
-      return;
+      return false;
     }
 
     gameAudio.unlock();
+
+    const refDir =
+      turnQueueRef.current.length > 0
+        ? turnQueueRef.current[turnQueueRef.current.length - 1]
+        : dirRef.current;
+
+    // Reject invalid 180-degree reversals against the active/last-queued direction
+    if (OPPOSITE_DIR[nextDir] === refDir) {
+      return false;
+    }
 
     if (
       launchGraceRef.current > 0 &&
@@ -402,93 +438,184 @@ export default function App() {
       launchGraceRef.current = 0;
     }
 
-    turnQueueRef.current = enqueueDirection(
+    if (nextDir === refDir) {
+      return true;
+    }
+
+    const updatedQueue = enqueueDirection(
       turnQueueRef.current,
       dirRef.current,
       nextDir,
       2,
     );
+    if (updatedQueue === turnQueueRef.current) {
+      return false;
+    }
+    turnQueueRef.current = updatedQueue;
+    return true;
   }, []);
 
-  // Swipe-anywhere gesture handler on gameplay viewport
+  // Unified, rock-solid swipe-anywhere steering (Touch + Pointer fallback)
   useEffect(() => {
+    let activeTouchId: number | null = null;
     let activePointerId: number | null = null;
-    let x0 = 0;
-    let y0 = 0;
-    let turnedInGesture = false;
+    let anchorX = 0;
+    let anchorY = 0;
+    let lastGestureDir: Direction | null = null;
 
-    const onPointerDown = (e: PointerEvent) => {
+    const isInteractiveHudOrModal = (target: EventTarget | null) =>
+      target instanceof Element &&
+      Boolean(target.closest('header, button, [role="dialog"]'));
+
+    const canSteerNow = () =>
+      gameStateRef.current.status === 'PLAYING' &&
+      !isGameMenuOpenRef.current &&
+      !isHowToPlayOpenRef.current &&
+      !isSettingsOpenRef.current;
+
+    const processSwipeMove = (cx: number, cy: number) => {
+      const dx = cx - anchorX;
+      const dy = cy - anchorY;
+
+      if (lastGestureDir === null) {
+        const dir = detectSwipeDirection(
+          dx,
+          dy,
+          getConfig('swipeThresholdPx'),
+          getConfig('swipeDominanceRatio'),
+        );
+        if (!dir) return;
+        const accepted = queueDirection(dir);
+        if (!accepted) return;
+        lastGestureDir = dir;
+        anchorX = cx;
+        anchorY = cy;
+        return;
+      }
+
+      // While continuing in the same direction, advance the anchor along that axis
+      // so a long stroke never accumulates stale delta that triggers false turns.
+      if (lastGestureDir === 'right' && dx > 0) {
+        anchorX = cx;
+      } else if (lastGestureDir === 'left' && dx < 0) {
+        anchorX = cx;
+      } else if (lastGestureDir === 'down' && dy > 0) {
+        anchorY = cy;
+      } else if (lastGestureDir === 'up' && dy < 0) {
+        anchorY = cy;
+      }
+
+      // Allow sharp intentional L-swipes (perpendicular turns) in one continuous gesture
+      const nextDx = cx - anchorX;
+      const nextDy = cy - anchorY;
+      const turnDir = detectSwipeDirection(
+        nextDx,
+        nextDy,
+        getConfig('swipeTurnThresholdPx'),
+        1.3,
+      );
       if (
-        gameStateRef.current.status !== 'PLAYING' ||
-        isGameMenuOpenRef.current ||
-        isHowToPlayOpenRef.current ||
-        isSettingsOpenRef.current
+        turnDir &&
+        turnDir !== lastGestureDir &&
+        OPPOSITE_DIR[turnDir] !== lastGestureDir
       ) {
-        return;
+        if (queueDirection(turnDir)) {
+          lastGestureDir = turnDir;
+          anchorX = cx;
+          anchorY = cy;
+        }
       }
-      const target = e.target as Element | null;
-      if (target?.closest('header, button, [role="dialog"]')) {
-        return;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (!canSteerNow() || isInteractiveHudOrModal(e.target)) return;
+      // Prevent browser scrolling, bounce, and double-tap zoom inside gameplay
+      if (e.cancelable) e.preventDefault();
+      if (activeTouchId !== null) return;
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+      activeTouchId = touch.identifier;
+      activePointerId = null;
+      anchorX = touch.clientX;
+      anchorY = touch.clientY;
+      lastGestureDir = null;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!canSteerNow()) return;
+      if (e.cancelable && !isInteractiveHudOrModal(e.target)) {
+        e.preventDefault();
       }
+      if (activeTouchId === null) return;
+      for (let i = 0; i < e.changedTouches.length; i += 1) {
+        const touch = e.changedTouches[i];
+        if (touch.identifier === activeTouchId) {
+          processSwipeMove(touch.clientX, touch.clientY);
+          break;
+        }
+      }
+    };
+
+    const onTouchEndOrCancel = (e: TouchEvent) => {
+      if (e.type === 'touchend' && canSteerNow()) {
+        gameAudio.unlock();
+      }
+      if (activeTouchId === null) return;
+      for (let i = 0; i < e.changedTouches.length; i += 1) {
+        if (e.changedTouches[i].identifier === activeTouchId) {
+          activeTouchId = null;
+          lastGestureDir = null;
+          break;
+        }
+      }
+    };
+
+    // Mouse / Pen drag fallback (touch handled strictly via TouchEvents above to prevent duplicates)
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
+      if (!canSteerNow() || isInteractiveHudOrModal(e.target)) return;
       if (activePointerId !== null && !e.isPrimary) return;
       activePointerId = e.pointerId;
-      x0 = e.clientX;
-      y0 = e.clientY;
-      turnedInGesture = false;
+      anchorX = e.clientX;
+      anchorY = e.clientY;
+      lastGestureDir = null;
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      if (e.pointerId !== activePointerId) return;
-      if (
-        gameStateRef.current.status !== 'PLAYING' ||
-        isGameMenuOpenRef.current ||
-        isHowToPlayOpenRef.current ||
-        isSettingsOpenRef.current
-      ) {
-        return;
-      }
-      const dx = e.clientX - x0;
-      const dy = e.clientY - y0;
-      const threshold = turnedInGesture
-        ? getConfig('swipeThresholdPx') + 8
-        : getConfig('swipeThresholdPx');
-
-      if (Math.max(Math.abs(dx), Math.abs(dy)) < threshold) return;
-
-      const dir: Direction =
-        Math.abs(dx) > Math.abs(dy)
-          ? dx > 0
-            ? 'right'
-            : 'left'
-          : dy > 0
-            ? 'down'
-            : 'up';
-
-      queueDirection(dir);
-      x0 = e.clientX;
-      y0 = e.clientY;
-      turnedInGesture = true;
+      if (e.pointerType === 'touch') return;
+      if (e.pointerId !== activePointerId || !canSteerNow()) return;
+      processSwipeMove(e.clientX, e.clientY);
     };
 
-    const onPointerUp = (e: PointerEvent) => {
+    const onPointerUpOrCancel = (e: PointerEvent) => {
       if (e.pointerId === activePointerId) {
         activePointerId = null;
+        lastGestureDir = null;
       }
     };
 
+    window.addEventListener('touchstart', onTouchStart, {passive: false});
+    window.addEventListener('touchmove', onTouchMove, {passive: false});
+    window.addEventListener('touchend', onTouchEndOrCancel, {passive: true});
+    window.addEventListener('touchcancel', onTouchEndOrCancel, {passive: true});
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('pointercancel', onPointerUp);
+    window.addEventListener('pointerup', onPointerUpOrCancel);
+    window.addEventListener('pointercancel', onPointerUpOrCancel);
+
     return () => {
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', onTouchEndOrCancel);
+      window.removeEventListener('touchcancel', onTouchEndOrCancel);
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('pointerup', onPointerUpOrCancel);
+      window.removeEventListener('pointercancel', onPointerUpOrCancel);
     };
   }, [queueDirection]);
 
-  // Unified keyboard handler: Arrows/WASD, Enter/Space on Title/End, Esc/Space/P Pause
+  // Unified desktop keyboard handler: Arrows/WASD, Enter/Space on Title/End, Esc/Space/P Pause
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing) return;
@@ -522,7 +649,6 @@ export default function App() {
         }
       }
 
-      // Title / End screen Start handshake via Enter or Space
       if (
         (key === 'Enter' || key === ' ' || code === 'Space') &&
         !isHowToPlayOpenRef.current &&
@@ -544,7 +670,6 @@ export default function App() {
         }
       }
 
-      // Pause toggle via Space or P during active play
       if (
         (key === ' ' || code === 'Space' || key === 'p' || key === 'P') &&
         gameStateRef.current.status === 'PLAYING' &&
@@ -557,7 +682,6 @@ export default function App() {
         return;
       }
 
-      // Directional steering
       if (
         gameStateRef.current.status === 'PLAYING' &&
         !isGameMenuOpenRef.current &&
@@ -599,7 +723,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [queueDirection, quitToMenu, startRun]);
 
-  // Auto-pause only when tab/app is actually hidden (mobile switch / minimize)
+  // Auto-pause only when tab/app becomes hidden
   useEffect(() => {
     const onVisibilityChange = () => {
       if (
@@ -617,12 +741,22 @@ export default function App() {
 
   const spawnBurst = useCallback(
     (gridX: number, gridY: number, color: string, count: number) => {
-      const pad = 28;
-      const cellSize = (canvasWidth - pad * 2) / gridSize;
-      const cx = pad + (gridX + 0.5) * cellSize;
-      const cy = pad + (gridY + 0.5) * cellSize;
+      const cellSize = (canvasWidth - boardPad * 2) / gridSize;
+      const cx = boardPad + (gridX + 0.5) * cellSize;
+      const cy = boardPad + (gridY + 0.5) * cellSize;
       const reduced = prefersReducedMotion();
       const total = reduced ? Math.min(4, count) : count;
+
+      if (!reduced) {
+        ringsRef.current.push({
+          x: cx,
+          y: cy,
+          maxRadius: cellSize * 1.45,
+          color,
+          life: 0,
+          maxLife: 0.34,
+        });
+      }
 
       for (let i = 0; i < total; i += 1) {
         const angle = (Math.PI * 2 * i) / total + (Math.random() - 0.5) * 0.4;
@@ -640,7 +774,7 @@ export default function App() {
         });
       }
     },
-    [canvasWidth, gridSize],
+    [boardPad, canvasWidth, gridSize],
   );
 
   // --- SIMULATION UPDATE ---
@@ -677,6 +811,18 @@ export default function App() {
         }
       }
       particlesRef.current = nextParticles;
+    }
+
+    if (ringsRef.current.length > 0) {
+      const nextRings: BurstRing[] = [];
+      for (let i = 0; i < ringsRef.current.length; i += 1) {
+        const ring = ringsRef.current[i];
+        ring.life += deltaTime;
+        if (ring.life < ring.maxLife) {
+          nextRings.push(ring);
+        }
+      }
+      ringsRef.current = nextRings;
     }
 
     if (popupsRef.current.length > 0) {
@@ -722,21 +868,24 @@ export default function App() {
       return;
     }
 
-    const tickMs = computeTickMs(
-      difficultyRef.current,
-      scoreRef.current,
-      assistOnRef.current,
-    );
-    currentTickMsRef.current = tickMs;
+    // Use the locked tick duration for this active step so eating food mid-step
+    // never causes a mid-cell visual speed jump.
     tickAccumMsRef.current += deltaTime * 1000;
+    let stepsThisFrame = 0;
+    const maxStepsPerFrame = 2;
 
-    while (tickAccumMsRef.current >= tickMs) {
-      tickAccumMsRef.current -= tickMs;
+    while (
+      tickAccumMsRef.current >= activeStepDurationMsRef.current &&
+      stepsThisFrame < maxStepsPerFrame
+    ) {
+      tickAccumMsRef.current -= activeStepDurationMsRef.current;
+      stepsThisFrame += 1;
 
       const snake = snakeRef.current;
       if (snake.length === 0) break;
 
       const prevSnapshot = snake.map((p) => ({...p}));
+      const prevHeading = dirRef.current;
       const stepRes = stepSnakeTick(
         snake,
         dirRef.current,
@@ -765,6 +914,7 @@ export default function App() {
       }
 
       assistGraceUsedRef.current = false;
+      prevDirRef.current = prevHeading;
       prevSnakeRef.current = prevSnapshot;
       snakeRef.current = stepRes.nextSnake;
 
@@ -815,12 +965,11 @@ export default function App() {
 
         triggerHaptic(12);
 
-        const pad = 28;
-        const cellSize = (canvasWidth - pad * 2) / gridSize;
+        const cellSize = (canvasWidth - boardPad * 2) / gridSize;
         spawnBurst(eatenFood.x, eatenFood.y, blendedThemeRef.current.food, 12);
         popupsRef.current.push({
-          x: pad + (eatenFood.x + 0.5) * cellSize,
-          y: pad + (eatenFood.y + 0.3) * cellSize,
+          x: boardPad + (eatenFood.x + 0.5) * cellSize,
+          y: boardPad + (eatenFood.y + 0.3) * cellSize,
           text: '+1',
           color: nextTheme.textPrimary,
           life: 0,
@@ -854,6 +1003,13 @@ export default function App() {
           }));
         }
       }
+
+      // Compute next tick duration cleanly at the start of the upcoming grid step
+      activeStepDurationMsRef.current = computeTickMs(
+        difficultyRef.current,
+        scoreRef.current,
+        assistOnRef.current,
+      );
     }
   };
 
@@ -861,10 +1017,84 @@ export default function App() {
   const draw = (ctx: CanvasRenderingContext2D) => {
     prepareCanvas(ctx, canvasWidth, canvasHeight);
     const theme = blendedThemeRef.current;
-    const pad = 28;
+    const pad = boardPad;
     const boardSize = canvasWidth - pad * 2;
     const cellSize = boardSize / gridSize;
     const reduced = prefersReducedMotion();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    // Cache static arena background, checkerboard, and grid lines offscreen
+    const cacheKey = `${dpr}|${theme.bg}|${theme.boardBg}|${theme.gridLine}|${theme.isDark ? 1 : 0}`;
+    if (!boardCacheRef.current || boardCacheRef.current.key !== cacheKey) {
+      const offscreen =
+        boardCacheRef.current?.canvas ?? document.createElement('canvas');
+      const targetW = Math.floor(canvasWidth * dpr);
+      const targetH = Math.floor(canvasHeight * dpr);
+      if (offscreen.width !== targetW || offscreen.height !== targetH) {
+        offscreen.width = targetW;
+        offscreen.height = targetH;
+      }
+      const octx = offscreen.getContext('2d');
+      if (octx) {
+        octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        octx.fillStyle = theme.bg;
+        octx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+        // Layered outer depth ring (crisp, zero CPU blur)
+        octx.save();
+        drawRoundedRectPath(
+          octx,
+          pad - 3,
+          pad + 4,
+          boardSize + 6,
+          boardSize + 4,
+          19,
+        );
+        octx.fillStyle = theme.isDark
+          ? 'rgba(0, 0, 0, 0.38)'
+          : 'rgba(6, 78, 59, 0.1)';
+        octx.fill();
+        octx.restore();
+
+        drawRoundedRectPath(octx, pad, pad, boardSize, boardSize, 16);
+        octx.fillStyle = theme.boardBg;
+        octx.fill();
+
+        octx.save();
+        drawRoundedRectPath(octx, pad, pad, boardSize, boardSize, 16);
+        octx.clip();
+
+        // Subtle alternating checkerboard tint for effortless spatial alignment
+        octx.fillStyle = theme.isDark
+          ? 'rgba(255, 255, 255, 0.025)'
+          : 'rgba(6, 95, 70, 0.026)';
+        for (let y = 0; y < gridSize; y += 1) {
+          for (let x = y % 2; x < gridSize; x += 2) {
+            octx.fillRect(
+              pad + x * cellSize,
+              pad + y * cellSize,
+              cellSize,
+              cellSize,
+            );
+          }
+        }
+
+        // Crisp Grid Lines
+        octx.strokeStyle = theme.gridLine;
+        octx.lineWidth = 1;
+        octx.beginPath();
+        for (let i = 1; i < gridSize; i += 1) {
+          const pos = Math.round(pad + i * cellSize) + 0.5;
+          octx.moveTo(pos, pad);
+          octx.lineTo(pos, pad + boardSize);
+          octx.moveTo(pad, pos);
+          octx.lineTo(pad + boardSize, pos);
+        }
+        octx.stroke();
+        octx.restore();
+      }
+      boardCacheRef.current = {canvas: offscreen, key: cacheKey};
+    }
 
     ctx.fillStyle = theme.bg;
     ctx.fillRect(0, 0, canvasWidth, canvasHeight);
@@ -878,47 +1108,31 @@ export default function App() {
       ctx.translate(sx, sy);
     }
 
-    // Fast crisp outer depth ring (zero CPU Gaussian blur overhead)
-    ctx.save();
-    drawRoundedRectPath(ctx, pad - 3, pad + 3, boardSize + 6, boardSize + 4, 21);
-    ctx.fillStyle = theme.isDark
-      ? 'rgba(0, 0, 0, 0.35)'
-      : 'rgba(15, 23, 42, 0.09)';
-    ctx.fill();
-    ctx.restore();
-
-    drawRoundedRectPath(ctx, pad, pad, boardSize, boardSize, 18);
-    ctx.fillStyle = theme.boardBg;
-    ctx.fill();
+    if (boardCacheRef.current) {
+      ctx.drawImage(
+        boardCacheRef.current.canvas,
+        0,
+        0,
+        canvasWidth,
+        canvasHeight,
+      );
+    }
 
     ctx.save();
-    drawRoundedRectPath(ctx, pad, pad, boardSize, boardSize, 18);
+    drawRoundedRectPath(ctx, pad, pad, boardSize, boardSize, 16);
     ctx.clip();
 
-    // Subtle Grid Lines
-    ctx.strokeStyle = theme.gridLine;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let i = 1; i < gridSize; i += 1) {
-      const pos = Math.round(pad + i * cellSize) + 0.5;
-      ctx.moveTo(pos, pad);
-      ctx.lineTo(pos, pad + boardSize);
-      ctx.moveTo(pad, pos);
-      ctx.lineTo(pad + boardSize, pos);
-    }
-    ctx.stroke();
-
-    // Food Orb with glow, leaf, and non-color sparkle cue
+    // Food Orb with glow, glossy highlight, leaf, and subtle sparkle
     const food = foodRef.current;
     if (food) {
       const fx = pad + (food.x + 0.5) * cellSize;
       const fy = pad + (food.y + 0.5) * cellSize;
       const pulse = reduced
         ? 1
-        : 1 + 0.08 * Math.sin(elapsedTimeRef.current * 5.2);
-      const baseR = Math.max(4, cellSize * 0.34 * pulse);
+        : 1 + 0.07 * Math.sin(elapsedTimeRef.current * 4.8);
+      const baseR = Math.max(4, cellSize * 0.35 * pulse);
 
-      const glowR = Math.max(0, baseR * 1.9);
+      const glowR = Math.max(0, baseR * 1.95);
       const glowGrad = ctx.createRadialGradient(
         fx,
         fy,
@@ -940,10 +1154,10 @@ export default function App() {
       ctx.fill();
 
       ctx.strokeStyle = theme.snakeOutline;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2.2;
       ctx.stroke();
 
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
       ctx.beginPath();
       ctx.arc(
         fx - baseR * 0.32,
@@ -955,7 +1169,7 @@ export default function App() {
       ctx.fill();
 
       ctx.save();
-      ctx.translate(fx + baseR * 0.2, fy - baseR * 0.78);
+      ctx.translate(fx + baseR * 0.22, fy - baseR * 0.78);
       ctx.rotate(-0.45);
       ctx.fillStyle = theme.foodLeaf;
       ctx.beginPath();
@@ -972,7 +1186,7 @@ export default function App() {
       ctx.restore();
 
       if (!reduced) {
-        const sparkAngle = elapsedTimeRef.current * 2.2;
+        const sparkAngle = elapsedTimeRef.current * 2.1;
         const sx = fx + baseR * 0.92 * Math.cos(sparkAngle);
         const sy = fy + baseR * 0.92 * Math.sin(sparkAngle);
         ctx.strokeStyle = theme.textPrimary;
@@ -986,7 +1200,7 @@ export default function App() {
       }
     }
 
-    // Interpolated Vector Serpent
+    // 5. Interpolated Vector Serpent (restored smooth per-segment curvature & dorsal nodes)
     const snake = snakeRef.current;
     const prevSnake = prevSnakeRef.current;
     if (snake.length > 0) {
@@ -1001,49 +1215,34 @@ export default function App() {
 
       const t = canInterp
         ? clamp(
-            tickAccumMsRef.current / Math.max(1, currentTickMsRef.current),
+            tickAccumMsRef.current /
+              Math.max(1, activeStepDurationMsRef.current),
             0,
             1,
           )
         : 1;
 
-      const pts: {x: number; y: number}[] = [];
-      for (let i = 0; i < snake.length; i += 1) {
-        const curr = snake[i];
-        const prev = prevSnake[Math.min(i, prevSnake.length - 1)] ?? curr;
-        const ix = prev.x + (curr.x - prev.x) * t;
-        const iy = prev.y + (curr.y - prev.y) * t;
-        pts.push({
-          x: pad + (ix + 0.5) * cellSize,
-          y: pad + (iy + 0.5) * cellSize,
-        });
-      }
+      const pts = interpolateSnakePoints(snake, prevSnake, t, pad, cellSize);
 
       if (pts.length > 1) {
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
+
+        // Outer serpent outline
         ctx.strokeStyle = theme.snakeOutline;
         ctx.lineWidth = cellSize * 0.82;
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, pts[0].y);
-        for (let i = 1; i < pts.length; i += 1) {
-          ctx.lineTo(pts[i].x, pts[i].y);
-        }
+        traceSerpentSpine(ctx, pts);
         ctx.stroke();
 
+        // Inner colored serpent body
         ctx.strokeStyle = theme.snakeBody;
         ctx.lineWidth = cellSize * 0.68;
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, pts[0].y);
-        for (let i = 1; i < pts.length; i += 1) {
-          ctx.lineTo(pts[i].x, pts[i].y);
-        }
+        traceSerpentSpine(ctx, pts);
         ctx.stroke();
 
+        // Subtle rhythmic segment nodes along the spine with natural tail taper
         for (let i = pts.length - 1; i >= 1; i -= 1) {
-          const taper =
-            i >= pts.length - 2 ? 0.72 + (pts.length - 1 - i) * 0.14 : 1;
-          const segR = Math.max(2, cellSize * 0.24 * taper);
+          const segR = computeSegmentNodeRadius(i, pts.length, cellSize);
           ctx.fillStyle = i % 2 === 0 ? theme.snakeHead : theme.snakeBody;
           ctx.globalAlpha = 0.35;
           ctx.beginPath();
@@ -1053,8 +1252,13 @@ export default function App() {
         ctx.globalAlpha = 1;
       }
 
+      // Expressive Snake Head with smooth turning & food-tracking eyes
       const headPt = pts[0];
-      const headAngle = DIR_ANGLE[dirRef.current];
+      const headAngle = interpolateHeadAngle(
+        prevDirRef.current,
+        dirRef.current,
+        reduced ? 1 : t,
+      );
       const foodPxX = pad + (food.x + 0.5) * cellSize;
       const foodPxY = pad + (food.y + 0.5) * cellSize;
       const lookAngle = Math.atan2(foodPxY - headPt.y, foodPxX - headPt.x);
@@ -1103,6 +1307,21 @@ export default function App() {
       ctx.restore();
     }
 
+    // Expanding collection rings
+    for (let i = 0; i < ringsRef.current.length; i += 1) {
+      const ring = ringsRef.current[i];
+      const progress = ring.life / ring.maxLife;
+      const radius = cellSize * 0.35 + ring.maxRadius * progress;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, (1 - progress) * 0.65);
+      ctx.strokeStyle = ring.color;
+      ctx.lineWidth = 3 * (1 - progress * 0.5);
+      ctx.beginPath();
+      ctx.arc(ring.x, ring.y, radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // Particles & Floating Popups
     for (let i = 0; i < particlesRef.current.length; i += 1) {
       const p = particlesRef.current[i];
@@ -1135,9 +1354,9 @@ export default function App() {
 
     ctx.restore(); // End board clip
 
-    drawRoundedRectPath(ctx, pad, pad, boardSize, boardSize, 18);
+    drawRoundedRectPath(ctx, pad, pad, boardSize, boardSize, 16);
     ctx.strokeStyle = theme.boardBorder;
-    ctx.lineWidth = 4;
+    ctx.lineWidth = 3.5;
     ctx.stroke();
 
     ctx.restore(); // End shake
@@ -1193,13 +1412,6 @@ export default function App() {
     if (next) triggerHaptic(15);
   };
 
-  const toggleDpad = () => {
-    const next = !dpadEnabled;
-    setDpadEnabled(next);
-    safeWriteStorage(STORAGE_KEYS.dpadEnabled, next);
-    gameAudio.playCrispClick();
-  };
-
   const toggleAssist = () => {
     const next = !assistOn;
     setAssistOn(next);
@@ -1215,13 +1427,15 @@ export default function App() {
 
   return (
     <div
-      className="fixed inset-0 overflow-hidden touch-none flex flex-col select-none transition-colors duration-500"
+      className="fixed inset-0 overflow-hidden flex flex-col select-none transition-colors duration-500"
       style={{
         backgroundColor: activeTheme.bg,
         color: activeTheme.textPrimary,
         fontFamily: getConfig('fontFamily'),
         paddingTop: 'env(safe-area-inset-top, 0px)',
         paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+        paddingLeft: 'env(safe-area-inset-left, 0px)',
+        paddingRight: 'env(safe-area-inset-right, 0px)',
       }}>
       <GameHud
         score={gameState.score}
@@ -1237,9 +1451,9 @@ export default function App() {
         }}
       />
 
-      {/* Playable Square Canvas Area */}
+      {/* Playable Square Canvas Area — clean centered arena, zero directional buttons or banners */}
       <main
-        className="flex-1 w-full min-h-0 relative flex items-center justify-center p-1.5 sm:p-3"
+        className="flex-1 w-full min-h-0 relative flex items-center justify-center p-2 sm:p-4 touch-none"
         style={{containerType: 'size'}}>
         <canvas
           ref={canvasRef}
@@ -1253,7 +1467,7 @@ export default function App() {
           className="block rounded-2xl touch-none"
         />
 
-        {/* Non-blocking Theme Shift Toast */}
+        {/* Non-blocking World Evolution Toast */}
         {themeToast && gameState.status === 'PLAYING' && (
           <div
             role="status"
@@ -1267,31 +1481,7 @@ export default function App() {
             <span>NEW WORLD: {themeToast.name.toUpperCase()}</span>
           </div>
         )}
-
-        {/* Non-blocking Post-Start READY Prompt (positioned above center so snake stays visible) */}
-        {gameState.status === 'PLAYING' &&
-          launchGraceRef.current > 0 &&
-          !isGameMenuOpen && (
-            <div className="pointer-events-none absolute inset-x-0 top-6 sm:top-8 z-20 flex justify-center">
-              <div
-                className="px-4 py-2 rounded-xl border-2 shadow-xl font-extrabold text-xs sm:text-sm tracking-wider uppercase"
-                style={{
-                  backgroundColor: activeTheme.accent,
-                  color: activeTheme.accentText,
-                  borderColor: activeTheme.boardBorder,
-                }}>
-                {isTouchDevice || dpadEnabled
-                  ? 'Swipe or Tap Pad to Steer'
-                  : 'Ready · Arrows or WASD'}
-              </div>
-            </div>
-          )}
       </main>
-
-      {/* Optional Mobile Touch Pad cleanly below the board */}
-      {dpadEnabled && gameState.status === 'PLAYING' && (
-        <TouchDpad theme={activeTheme} onSteer={queueDirection} />
-      )}
 
       {/* START / TITLE SCREEN */}
       {gameState.status === 'START' && (
@@ -1344,13 +1534,11 @@ export default function App() {
           sfxMuted={sfxMuted}
           musicMuted={musicMuted}
           vibrationEnabled={vibrationEnabled}
-          dpadEnabled={dpadEnabled}
           assistOn={assistOn}
           onSelectDifficulty={selectDifficulty}
           onToggleSfx={toggleSfx}
           onToggleMusic={toggleMusic}
           onToggleVibration={toggleVibration}
-          onToggleDpad={toggleDpad}
           onToggleAssist={toggleAssist}
           onClose={() => {
             gameAudio.playCrispClick();
@@ -1369,7 +1557,7 @@ export default function App() {
         />
       )}
 
-      {/* GAME OVER / VICTORY MODAL */}
+      {/* GAME OVER & VICTORY MODAL */}
       {(gameState.status === 'GAME_OVER' || gameState.status === 'VICTORY') && (
         <EndGameOverlay
           status={gameState.status}

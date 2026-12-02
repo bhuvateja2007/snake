@@ -77,14 +77,9 @@ export const GameHud: React.FC<GameHudProps> = ({
           <span aria-hidden="true" className="opacity-30">
             ·
           </span>
-          <span
-            className="w-2.5 h-2.5 rounded-full shrink-0 border"
-            style={{
-              backgroundColor: theme.snakeHead,
-              borderColor: theme.snakeOutline,
-            }}
-          />
-          <span data-testid="hud-theme">{theme.name}</span>
+          <span data-testid="hud-theme" className="font-bold">
+            {theme.name}
+          </span>
           <span aria-hidden="true" className="opacity-30">
             ·
           </span>
@@ -93,14 +88,12 @@ export const GameHud: React.FC<GameHudProps> = ({
           </span>
         </div>
 
-        {/* Compact mobile theme name */}
-        <div className="flex sm:hidden items-center gap-1.5 text-xs font-bold truncate">
-          <span
-            className="w-2 h-2 rounded-full shrink-0"
-            style={{backgroundColor: theme.snakeHead}}
-          />
-          <span className="truncate">{theme.name}</span>
-        </div>
+        {/* Compact mobile world name (clean, no dot) */}
+        <span
+          data-testid="hud-theme-mobile"
+          className="sm:hidden text-xs font-bold truncate">
+          {theme.name}
+        </span>
       </div>
 
       {/* Right Zone: Connectivity Icon + Menu Action */}
