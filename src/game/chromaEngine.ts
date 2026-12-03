@@ -583,9 +583,23 @@ export function interpolateSnakePoints(
   pad: number,
   cellSize: number,
 ): CanvasPoint[] {
-  const p = clamp(t, 0, 1);
   const pts: CanvasPoint[] = [];
-  for (let i = 0; i < snake.length; i += 1) {
+  interpolateSnakePointsInto(pts, snake, prevSnake, t, pad, cellSize);
+  return pts;
+}
+
+export function interpolateSnakePointsInto(
+  out: CanvasPoint[],
+  snake: GridPoint[],
+  prevSnake: GridPoint[],
+  t: number,
+  pad: number,
+  cellSize: number,
+): void {
+  const p = clamp(t, 0, 1);
+  const len = snake.length;
+  out.length = len;
+  for (let i = 0; i < len; i += 1) {
     const curr = snake[i];
     const prev =
       prevSnake.length > 0
@@ -593,12 +607,15 @@ export function interpolateSnakePoints(
         : curr;
     const ix = prev.x + (curr.x - prev.x) * p;
     const iy = prev.y + (curr.y - prev.y) * p;
-    pts.push({
-      x: pad + (ix + 0.5) * cellSize,
-      y: pad + (iy + 0.5) * cellSize,
-    });
+    const px = pad + (ix + 0.5) * cellSize;
+    const py = pad + (iy + 0.5) * cellSize;
+    if (out[i]) {
+      out[i].x = px;
+      out[i].y = py;
+    } else {
+      out[i] = {x: px, y: py};
+    }
   }
-  return pts;
 }
 
 export function interpolateHeadAngle(

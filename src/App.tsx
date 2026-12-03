@@ -24,11 +24,10 @@ import {
   getThemeForScore,
   GridPoint,
   interpolateHeadAngle,
-  interpolateSnakePoints,
+  interpolateSnakePointsInto,
   interpolateTheme,
   OPPOSITE_DIR,
   Particle,
-  prefersReducedMotion,
   RunStats,
   safeReadStorage,
   safeWriteStorage,
@@ -44,6 +43,16 @@ import {
   getConfig,
   STORAGE_KEYS,
 } from './game/constants';
+import {
+  computeOptimalBackingSize,
+  detectDeviceCapabilities,
+  getQualitySettings,
+  QualitySettings,
+  QualityTier,
+  quantizeFadeStep,
+  resolveQualityTier,
+  stepDownQualityTier,
+} from './game/qualityProfile';
 import {gameAudio} from './utils/gameAudio';
 
 type GameStatus = 'START' | 'PLAYING' | 'GAME_OVER' | 'VICTORY';
@@ -65,17 +74,42 @@ interface BurstRing {
 
 function prepareCanvas(
   ctx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-): void {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const targetW = Math.floor(width * dpr);
-  const targetH = Math.floor(height * dpr);
+  logicalWidth: number,
+  logicalHeight: number,
+  cssWidth: number,
+  cssHeight: number,
+  maxDpr: number,
+): number {
+  const deviceDpr = window.devicePixelRatio || 1;
+  const {width: targetW, height: targetH} = computeOptimalBackingSize(
+    cssWidth,
+    cssHeight,
+    deviceDpr,
+    maxDpr,
+    logicalWidth,
+    logicalHeight,
+  );
   if (ctx.canvas.width !== targetW || ctx.canvas.height !== targetH) {
     ctx.canvas.width = targetW;
     ctx.canvas.height = targetH;
   }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const scaleX = targetW / logicalWidth;
+  const scaleY = targetH / logicalHeight;
+  ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+  return scaleX;
+}
+
+function compactArrayInPlace<T>(items: T[], keepFn: (item: T) => boolean): void {
+  let writeIdx = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    if (keepFn(items[i])) {
+      if (writeIdx !== i) {
+        items[writeIdx] = items[i];
+      }
+      writeIdx += 1;
+    }
+  }
+  items.length = writeIdx;
 }
 
 function drawRoundedRectPath(
@@ -239,12 +273,69 @@ export default function App() {
   const themeFadeProgressRef = useRef(1);
   const blendedThemeRef = useRef<ChromaTheme>(getThemeForScore(0).theme);
 
+  // Device-adaptive quality & zero-alloc rendering refs
+  const reducedMotionRef = useRef<boolean>(false);
+  const qualityTierRef = useRef<QualityTier>('high');
+  const qualitySettingsRef = useRef<QualitySettings>(getQualitySettings('high'));
+  const canvasCssSizeRef = useRef<{width: number; height: number}>({
+    width: canvasWidth,
+    height: canvasHeight,
+  });
+  const snakePtsScratchRef = useRef<CanvasPoint[]>([]);
+  const dirtyDrawRef = useRef<boolean>(true);
+  const slowFrameStreakRef = useRef<number>(0);
+
   // VFX refs
   const particlesRef = useRef<Particle[]>([]);
   const ringsRef = useRef<BurstRing[]>([]);
   const popupsRef = useRef<FloatingPopup[]>([]);
   const toastTimeoutRef = useRef<number | null>(null);
   const bumpTimeoutRef = useRef<number | null>(null);
+
+  // Track reduced-motion media query & device capabilities without per-frame DOM queries
+  useEffect(() => {
+    const syncQuality = () => {
+      const caps = detectDeviceCapabilities();
+      reducedMotionRef.current = Boolean(caps.reducedMotion);
+      const tier = resolveQualityTier(caps);
+      qualityTierRef.current = tier;
+      qualitySettingsRef.current = getQualitySettings(tier);
+      dirtyDrawRef.current = true;
+    };
+
+    syncQuality();
+
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+    mq?.addEventListener?.('change', syncQuality);
+    window.addEventListener('resize', syncQuality);
+    return () => {
+      mq?.removeEventListener?.('change', syncQuality);
+      window.removeEventListener('resize', syncQuality);
+    };
+  }, []);
+
+  // Measure actual canvas CSS size so low-end high-DPR phones don't supersample unused pixels
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        canvasCssSizeRef.current = {width: rect.width, height: rect.height};
+        dirtyDrawRef.current = true;
+      }
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, []);
 
   // Sync document.body.dataset.state for predictable state parity
   useEffect(() => {
@@ -260,6 +351,7 @@ export default function App() {
       bodyState = 'gameover';
     }
     document.body.dataset.state = bodyState;
+    dirtyDrawRef.current = true;
   }, [gameState.status, isGameMenuOpen, isSettingsOpen, isHowToPlayOpen]);
 
   // Sync procedural arcade background music
@@ -643,8 +735,20 @@ export default function App() {
 
   // Unified desktop keyboard handler: Arrows/WASD, Enter/Space on Title/End, Esc/Space/P Pause
   useEffect(() => {
+    const isTextInputTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target.isContentEditable
+      );
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTextInputTarget(e.target)) return;
       const key = e.key;
       const code = e.code;
 
@@ -749,20 +853,28 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [queueDirection, quitToMenu, startRun]);
 
-  // Auto-pause only when tab/app becomes hidden
+  // Auto-pause cleanly when tab/app becomes hidden or page hides (iOS/Android app switch)
   useEffect(() => {
-    const onVisibilityChange = () => {
+    const autoPause = () => {
+      gestureStateRef.current = createSwipeGestureState();
       if (
-        document.hidden &&
         gameStateRef.current.status === 'PLAYING' &&
         !isGameMenuOpenRef.current
       ) {
         setIsGameMenuOpen(true);
       }
     };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        autoPause();
+      }
+    };
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () =>
+    window.addEventListener('pagehide', autoPause);
+    return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', autoPause);
+    };
   }, []);
 
   const spawnBurst = useCallback(
@@ -770,10 +882,14 @@ export default function App() {
       const cellSize = (canvasWidth - boardPad * 2) / gridSize;
       const cx = boardPad + (gridX + 0.5) * cellSize;
       const cy = boardPad + (gridY + 0.5) * cellSize;
-      const reduced = prefersReducedMotion();
-      const total = reduced ? Math.min(4, count) : count;
+      const reduced = reducedMotionRef.current;
+      const quality = qualitySettingsRef.current;
+      const scaledCount = Math.max(
+        3,
+        Math.round(count * (reduced ? 0.35 : quality.particleScale)),
+      );
 
-      if (!reduced) {
+      if (!reduced && quality.ringEnabled) {
         ringsRef.current.push({
           x: cx,
           y: cy,
@@ -784,8 +900,9 @@ export default function App() {
         });
       }
 
-      for (let i = 0; i < total; i += 1) {
-        const angle = (Math.PI * 2 * i) / total + (Math.random() - 0.5) * 0.4;
+      for (let i = 0; i < scaledCount; i += 1) {
+        const angle =
+          (Math.PI * 2 * i) / scaledCount + (Math.random() - 0.5) * 0.4;
         const speed = 70 + Math.random() * 140;
         particlesRef.current.push({
           x: cx,
@@ -806,9 +923,10 @@ export default function App() {
   // --- SIMULATION UPDATE ---
   const update = (deltaTime: number) => {
     elapsedTimeRef.current += deltaTime;
+    const reduced = reducedMotionRef.current;
 
     if (themeFadeProgressRef.current < 1) {
-      const fadeSec = prefersReducedMotion()
+      const fadeSec = reduced
         ? 0.01
         : Math.max(0.05, getConfig('themeTransitionSec'));
       themeFadeProgressRef.current = Math.min(
@@ -820,55 +938,48 @@ export default function App() {
         themeToRef.current,
         themeFadeProgressRef.current,
       );
+      dirtyDrawRef.current = true;
     }
 
     if (particlesRef.current.length > 0) {
-      const nextParticles: Particle[] = [];
-      for (let i = 0; i < particlesRef.current.length; i += 1) {
-        const p = particlesRef.current[i];
+      compactArrayInPlace(particlesRef.current, (p) => {
         p.life += deltaTime;
-        if (p.life < p.maxLife) {
-          p.x += p.vx * deltaTime;
-          p.y += p.vy * deltaTime;
-          p.vx *= 0.92;
-          p.vy *= 0.92;
-          p.alpha = 1 - p.life / p.maxLife;
-          nextParticles.push(p);
-        }
-      }
-      particlesRef.current = nextParticles;
+        if (p.life >= p.maxLife) return false;
+        p.x += p.vx * deltaTime;
+        p.y += p.vy * deltaTime;
+        p.vx *= 0.92;
+        p.vy *= 0.92;
+        p.alpha = 1 - p.life / p.maxLife;
+        return true;
+      });
+      dirtyDrawRef.current = true;
     }
 
     if (ringsRef.current.length > 0) {
-      const nextRings: BurstRing[] = [];
-      for (let i = 0; i < ringsRef.current.length; i += 1) {
-        const ring = ringsRef.current[i];
+      compactArrayInPlace(ringsRef.current, (ring) => {
         ring.life += deltaTime;
-        if (ring.life < ring.maxLife) {
-          nextRings.push(ring);
-        }
-      }
-      ringsRef.current = nextRings;
+        return ring.life < ring.maxLife;
+      });
+      dirtyDrawRef.current = true;
     }
 
     if (popupsRef.current.length > 0) {
-      const nextPopups: FloatingPopup[] = [];
-      for (let i = 0; i < popupsRef.current.length; i += 1) {
-        const pop = popupsRef.current[i];
+      compactArrayInPlace(popupsRef.current, (pop) => {
         pop.life += deltaTime;
-        if (pop.life < pop.maxLife) {
-          pop.y -= 42 * deltaTime;
-          nextPopups.push(pop);
-        }
-      }
-      popupsRef.current = nextPopups;
+        if (pop.life >= pop.maxLife) return false;
+        pop.y -= 42 * deltaTime;
+        return true;
+      });
+      dirtyDrawRef.current = true;
     }
 
     if (shakeTimerRef.current > 0) {
       shakeTimerRef.current = Math.max(0, shakeTimerRef.current - deltaTime);
+      dirtyDrawRef.current = true;
     }
     if (crashFlashRef.current > 0) {
       crashFlashRef.current = Math.max(0, crashFlashRef.current - deltaTime * 3);
+      dirtyDrawRef.current = true;
     }
 
     if (
@@ -929,8 +1040,8 @@ export default function App() {
           tickAccumMsRef.current = 0;
           break;
         }
-        dyingTimerRef.current = prefersReducedMotion() ? 0.05 : 0.3;
-        shakeTimerRef.current = prefersReducedMotion() ? 0 : 0.32;
+        dyingTimerRef.current = reduced ? 0.05 : 0.3;
+        shakeTimerRef.current = reduced ? 0 : 0.32;
         crashFlashRef.current = 1;
         spawnBurst(snake[0].x, snake[0].y, blendedThemeRef.current.food, 16);
         gameAudio.playCrashImpact();
@@ -1041,29 +1152,52 @@ export default function App() {
 
   // --- CANVAS RENDERER ---
   const draw = (ctx: CanvasRenderingContext2D) => {
-    prepareCanvas(ctx, canvasWidth, canvasHeight);
+    const quality = qualitySettingsRef.current;
+    const cssSize = canvasCssSizeRef.current;
+    const backingScale = prepareCanvas(
+      ctx,
+      canvasWidth,
+      canvasHeight,
+      cssSize.width,
+      cssSize.height,
+      quality.maxDpr,
+    );
     const theme = blendedThemeRef.current;
     const pad = boardPad;
     const boardSize = canvasWidth - pad * 2;
     const cellSize = boardSize / gridSize;
-    const reduced = prefersReducedMotion();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const reduced = reducedMotionRef.current;
 
-    // Cache static arena background, checkerboard, and grid lines offscreen
-    const cacheKey = `${dpr}|${theme.bg}|${theme.boardBg}|${theme.gridLine}|${theme.isDark ? 1 : 0}`;
+    // Quantize offscreen grid/checkerboard cache during 0.7s theme fades so older devices
+    // never rebuild the 400-cell checkerboard 60-120 times per second mid-transition.
+    const fadeProgress = themeFadeProgressRef.current;
+    const quantizedProgress = quantizeFadeStep(
+      fadeProgress,
+      quality.themeCacheStep,
+    );
+    const cacheTheme =
+      fadeProgress < 1
+        ? interpolateTheme(
+            themeFromRef.current,
+            themeToRef.current,
+            quantizedProgress,
+          )
+        : theme;
+
+    const cacheKey = `${backingScale.toFixed(3)}|${cacheTheme.bg}|${cacheTheme.boardBg}|${cacheTheme.gridLine}|${cacheTheme.isDark ? 1 : 0}`;
     if (!boardCacheRef.current || boardCacheRef.current.key !== cacheKey) {
       const offscreen =
         boardCacheRef.current?.canvas ?? document.createElement('canvas');
-      const targetW = Math.floor(canvasWidth * dpr);
-      const targetH = Math.floor(canvasHeight * dpr);
+      const targetW = ctx.canvas.width;
+      const targetH = ctx.canvas.height;
       if (offscreen.width !== targetW || offscreen.height !== targetH) {
         offscreen.width = targetW;
         offscreen.height = targetH;
       }
       const octx = offscreen.getContext('2d');
       if (octx) {
-        octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        octx.fillStyle = theme.bg;
+        octx.setTransform(backingScale, 0, 0, backingScale, 0, 0);
+        octx.fillStyle = cacheTheme.bg;
         octx.fillRect(0, 0, canvasWidth, canvasHeight);
 
         // Layered outer depth ring (crisp, zero CPU blur)
@@ -1076,14 +1210,14 @@ export default function App() {
           boardSize + 4,
           19,
         );
-        octx.fillStyle = theme.isDark
+        octx.fillStyle = cacheTheme.isDark
           ? 'rgba(0, 0, 0, 0.38)'
           : 'rgba(6, 78, 59, 0.1)';
         octx.fill();
         octx.restore();
 
         drawRoundedRectPath(octx, pad, pad, boardSize, boardSize, 16);
-        octx.fillStyle = theme.boardBg;
+        octx.fillStyle = cacheTheme.boardBg;
         octx.fill();
 
         octx.save();
@@ -1091,7 +1225,7 @@ export default function App() {
         octx.clip();
 
         // Subtle alternating checkerboard tint for effortless spatial alignment
-        octx.fillStyle = theme.isDark
+        octx.fillStyle = cacheTheme.isDark
           ? 'rgba(255, 255, 255, 0.025)'
           : 'rgba(6, 95, 70, 0.026)';
         for (let y = 0; y < gridSize; y += 1) {
@@ -1106,7 +1240,7 @@ export default function App() {
         }
 
         // Crisp Grid Lines
-        octx.strokeStyle = theme.gridLine;
+        octx.strokeStyle = cacheTheme.gridLine;
         octx.lineWidth = 1;
         octx.beginPath();
         for (let i = 1; i < gridSize; i += 1) {
@@ -1148,7 +1282,7 @@ export default function App() {
     drawRoundedRectPath(ctx, pad, pad, boardSize, boardSize, 16);
     ctx.clip();
 
-    // Food Orb with glow, glossy highlight, leaf, and subtle sparkle
+    // Food Orb with adaptive glow, glossy highlight, leaf, and subtle sparkle
     const food = foodRef.current;
     if (food) {
       const fx = pad + (food.x + 0.5) * cellSize;
@@ -1159,19 +1293,23 @@ export default function App() {
       const baseR = Math.max(4, cellSize * 0.35 * pulse);
 
       const glowR = Math.max(0, baseR * 1.95);
-      const glowGrad = ctx.createRadialGradient(
-        fx,
-        fy,
-        Math.max(0, baseR * 0.2),
-        fx,
-        fy,
-        glowR,
-      );
-      glowGrad.addColorStop(0, theme.foodGlow);
-      glowGrad.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = glowGrad;
+      if (quality.useFoodGlowGradient) {
+        const glowGrad = ctx.createRadialGradient(
+          fx,
+          fy,
+          Math.max(0, baseR * 0.2),
+          fx,
+          fy,
+          glowR,
+        );
+        glowGrad.addColorStop(0, theme.foodGlow);
+        glowGrad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = glowGrad;
+      } else {
+        ctx.fillStyle = theme.foodGlow;
+      }
       ctx.beginPath();
-      ctx.arc(fx, fy, glowR, 0, Math.PI * 2);
+      ctx.arc(fx, fy, glowR * (quality.useFoodGlowGradient ? 1 : 0.72), 0, Math.PI * 2);
       ctx.fill();
 
       ctx.fillStyle = theme.food;
@@ -1211,7 +1349,7 @@ export default function App() {
       ctx.fill();
       ctx.restore();
 
-      if (!reduced) {
+      if (!reduced && quality.useFoodSparkle) {
         const sparkAngle = elapsedTimeRef.current * 2.1;
         const sx = fx + baseR * 0.92 * Math.cos(sparkAngle);
         const sy = fy + baseR * 0.92 * Math.sin(sparkAngle);
@@ -1248,7 +1386,8 @@ export default function App() {
           )
         : 1;
 
-      const pts = interpolateSnakePoints(snake, prevSnake, t, pad, cellSize);
+      const pts = snakePtsScratchRef.current;
+      interpolateSnakePointsInto(pts, snake, prevSnake, t, pad, cellSize);
 
       if (pts.length > 1) {
         ctx.lineCap = 'round';
@@ -1388,7 +1527,7 @@ export default function App() {
     ctx.restore(); // End shake
   };
 
-  // --- 60FPS GAME LOOP (Mounted once, zero React re-render teardown) ---
+  // --- FRAME-RATE-INDEPENDENT GAME LOOP (Zero teardown, idle/hidden suspension, adaptive quality) ---
   const updateRef = useRef(update);
   const drawRef = useRef(draw);
   updateRef.current = update;
@@ -1397,17 +1536,94 @@ export default function App() {
   useEffect(() => {
     let raf = 0;
     let lastTime = performance.now();
-    const loop = (now: number) => {
-      const rawDt = Math.max(0, (now - lastTime) / 1000);
-      lastTime = now;
-      const dt = Math.min(rawDt, 0.05);
-      updateRef.current(dt);
-      const ctx = canvasRef.current?.getContext('2d');
-      if (ctx) drawRef.current(ctx);
-      raf = requestAnimationFrame(loop);
+    let skipWarmupFrames = 10;
+
+    const scheduleNext = () => {
+      if (!document.hidden && raf === 0) {
+        raf = requestAnimationFrame(loop);
+      }
     };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+
+    const loop = (now: number) => {
+      raf = 0;
+      if (document.hidden) {
+        return;
+      }
+
+      const rawDtMs = Math.max(0, now - lastTime);
+      lastTime = now;
+      const dt = Math.min(rawDtMs / 1000, 0.05);
+
+      const isActivelyPlaying =
+        gameStateRef.current.status === 'PLAYING' &&
+        !isGameMenuOpenRef.current &&
+        !isHowToPlayOpenRef.current &&
+        !isSettingsOpenRef.current;
+
+      // Adaptive performance guard: step quality down one tier if sustained active gameplay
+      // frames exceed ~26ms on stressed hardware (never alters simulation tick speeds).
+      if (isActivelyPlaying && qualityTierRef.current !== 'low') {
+        if (skipWarmupFrames > 0) {
+          skipWarmupFrames -= 1;
+        } else if (rawDtMs > 26 && rawDtMs < 150) {
+          slowFrameStreakRef.current += 1;
+          if (slowFrameStreakRef.current >= 30) {
+            const nextTier = stepDownQualityTier(qualityTierRef.current);
+            qualityTierRef.current = nextTier;
+            qualitySettingsRef.current = getQualitySettings(nextTier);
+            slowFrameStreakRef.current = 0;
+            dirtyDrawRef.current = true;
+          }
+        } else {
+          slowFrameStreakRef.current = Math.max(
+            0,
+            slowFrameStreakRef.current - 1,
+          );
+        }
+      } else {
+        slowFrameStreakRef.current = 0;
+      }
+
+      updateRef.current(dt);
+
+      const hasPendingVfx =
+        particlesRef.current.length > 0 ||
+        ringsRef.current.length > 0 ||
+        popupsRef.current.length > 0 ||
+        shakeTimerRef.current > 0 ||
+        crashFlashRef.current > 0 ||
+        themeFadeProgressRef.current < 1;
+
+      if (isActivelyPlaying || hasPendingVfx || dirtyDrawRef.current) {
+        const ctx = canvasRef.current?.getContext('2d');
+        if (ctx) {
+          drawRef.current(ctx);
+          dirtyDrawRef.current = false;
+        }
+      }
+
+      scheduleNext();
+    };
+
+    const onVisibilityResume = () => {
+      if (!document.hidden) {
+        lastTime = performance.now();
+        skipWarmupFrames = 10;
+        dirtyDrawRef.current = true;
+        scheduleNext();
+      } else if (raf !== 0) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityResume);
+    scheduleNext();
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityResume);
+      if (raf !== 0) cancelAnimationFrame(raf);
+    };
   }, []);
 
   const currentThemeData = getThemeForScore(gameState.score);

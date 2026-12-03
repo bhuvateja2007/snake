@@ -45,12 +45,12 @@ export const StartOverlay: React.FC<StartOverlayProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="start-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 sm:p-6 gap-3.5 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-4 min-[360px]:p-5 sm:p-6 gap-3 sm:gap-3.5 shadow-2xl">
         <div className="flex flex-col items-center gap-2">
-          <ChromaEmblemIcon className="w-16 h-16 sm:w-20 sm:h-20 [@media(max-height:480px)]:hidden" />
+          <ChromaEmblemIcon className="w-14 h-14 min-[360px]:w-16 min-[360px]:h-16 sm:w-20 sm:h-20 [@media(max-height:540px)]:hidden" />
           <h1
             id="start-title"
-            className="text-3xl sm:text-4xl font-extrabold tracking-tight text-center text-white"
+            className="text-2xl min-[360px]:text-3xl sm:text-4xl font-extrabold tracking-tight text-center text-white"
             style={{fontFamily: GAME_CONFIG.displayFontFamily}}>
             CHROMA SNAKE
           </h1>
@@ -152,7 +152,7 @@ export const PauseMenuOverlay: React.FC<PauseMenuOverlayProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="pause-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 gap-3 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-4 min-[360px]:p-5 gap-3 shadow-2xl">
         <h2
           id="pause-title"
           className="text-2xl sm:text-3xl font-extrabold tracking-tight text-center"
@@ -268,7 +268,7 @@ export const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 gap-3.5 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-4 min-[360px]:p-5 gap-3.5 shadow-2xl">
         <h2
           id="settings-title"
           className="text-2xl font-extrabold text-center"
@@ -362,7 +362,7 @@ export const HowToPlayOverlay: React.FC<HowToPlayOverlayProps> = ({onClose}) => 
       role="dialog"
       aria-modal="true"
       aria-labelledby="howto-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 gap-3.5 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-4 min-[360px]:p-5 gap-3.5 shadow-2xl">
         <h2
           id="howto-title"
           className="text-2xl font-extrabold text-center"
@@ -457,7 +457,7 @@ export const EndGameOverlay: React.FC<EndGameOverlayProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="endgame-title">
-      <div className="w-full max-w-md max-h-[calc(100dvh-24px)] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-5 sm:p-6 gap-3.5 shadow-2xl">
+      <div className="w-full max-w-md max-h-[calc(100dvh-24px-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] overflow-y-auto touch-pan-y overscroll-contain flex flex-col items-center bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-4 min-[360px]:p-5 sm:p-6 gap-3.5 shadow-2xl">
         <div className="flex items-center gap-2.5">
           {(isVictory || newBestRun) && (
             <TrophySvgIcon className="w-8 h-8 shrink-0" />
