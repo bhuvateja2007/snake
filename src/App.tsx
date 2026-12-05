@@ -53,6 +53,22 @@ import {
   resolveQualityTier,
   stepDownQualityTier,
 } from './game/qualityProfile';
+import {
+  advanceDeathTimer,
+  canPauseRun,
+  canSteerRun,
+  canStepSimulation,
+  createRunLifecycleState,
+  EndOutcome,
+  forceFinishDying,
+  RunLifecycleState,
+  StartOrigin,
+  tryBeginCollisionDeath,
+  tryCompleteVictory,
+  tryExitToMenu,
+  tryRecordSessionOutcome,
+  tryStartRun,
+} from './game/runLifecycle';
 import {gameAudio} from './utils/gameAudio';
 
 type GameStatus = 'START' | 'PLAYING' | 'GAME_OVER' | 'VICTORY';
@@ -245,8 +261,12 @@ export default function App() {
   vibrationRef.current = vibrationEnabled;
   const bestScoreRef = useRef(bestScore);
   bestScoreRef.current = bestScore;
+  const statsRef = useRef(stats);
+  statsRef.current = stats;
 
-  // --- SIMULATION REFS (60fps zero-react-rerender simulation state) ---
+  // --- AUTHORITATIVE RUN LIFECYCLE & SIMULATION REFS ---
+  const lifecycleRef = useRef<RunLifecycleState>(createRunLifecycleState());
+  const submittedSessionsRef = useRef<Set<number>>(new Set());
   const snakeRef = useRef<GridPoint[]>([]);
   const prevSnakeRef = useRef<GridPoint[]>([]);
   const dirRef = useRef<Direction>('right');
@@ -259,7 +279,6 @@ export default function App() {
     computeTickMs('normal', 0, false),
   );
   const launchGraceRef = useRef(0);
-  const dyingTimerRef = useRef(0);
   const shakeTimerRef = useRef(0);
   const crashFlashRef = useRef(0);
   const assistGraceUsedRef = useRef(false);
@@ -354,24 +373,16 @@ export default function App() {
     dirtyDrawRef.current = true;
   }, [gameState.status, isGameMenuOpen, isSettingsOpen, isHowToPlayOpen]);
 
-  // Sync procedural arcade background music
+  // Sync procedural arcade background music (only while actively playing and not dying/paused)
   useEffect(() => {
     const playing =
       gameState.status === 'PLAYING' &&
+      lifecycleRef.current.phase === 'ACTIVE' &&
       !isGameMenuOpen &&
       !isHowToPlayOpen &&
       !isSettingsOpen;
     gameAudio.syncMusicPlaying(playing);
   }, [gameState.status, isGameMenuOpen, isHowToPlayOpen, isSettingsOpen]);
-
-  // Victory / Defeat stingers
-  useEffect(() => {
-    if (gameState.status === 'GAME_OVER') {
-      gameAudio.playDefeatMotif();
-    } else if (gameState.status === 'VICTORY') {
-      gameAudio.playVictoryFanfare();
-    }
-  }, [gameState.status]);
 
   const triggerHaptic = useCallback((pattern: number | number[]) => {
     if (!vibrationRef.current) return;
@@ -435,7 +446,6 @@ export default function App() {
         scoreValue,
         assistOnRef.current,
       );
-      dyingTimerRef.current = 0;
       shakeTimerRef.current = 0;
       crashFlashRef.current = 0;
       assistGraceUsedRef.current = false;
@@ -451,6 +461,7 @@ export default function App() {
       themeToRef.current = theme;
       themeFadeProgressRef.current = 1;
       blendedThemeRef.current = theme;
+      dirtyDrawRef.current = true;
     },
     [gridSize],
   );
@@ -459,40 +470,137 @@ export default function App() {
     seedBoardState(0);
   }, [seedBoardState]);
 
-  const startRun = useCallback(() => {
-    gameAudio.unlock();
-    clearRunTimers();
-    setThemeToast(null);
-    setScoreBump(false);
-    setIsGameMenuOpen(false);
-    setIsHowToPlayOpen(false);
-    setIsSettingsOpen(false);
-    setNewBestRun(false);
+  const commitTerminalOutcome = useCallback(
+    (
+      outcome: EndOutcome,
+      sessionId: number,
+      scoreOverride?: number,
+      levelOverride?: number,
+    ) => {
+      if (
+        !tryRecordSessionOutcome(
+          submittedSessionsRef.current,
+          lifecycleRef.current,
+          sessionId,
+          outcome,
+        )
+      ) {
+        return;
+      }
 
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
+      gestureStateRef.current = createSwipeGestureState();
+      turnQueueRef.current = [];
+      tickAccumMsRef.current = 0;
+      isGameMenuOpenRef.current = false;
+      isHowToPlayOpenRef.current = false;
+      isSettingsOpenRef.current = false;
+      setIsGameMenuOpen(false);
+      setIsHowToPlayOpen(false);
+      setIsSettingsOpen(false);
 
-    seedBoardState(0);
-    launchGraceRef.current = getConfig('launchGraceSec');
-    setGameState({status: 'PLAYING', score: 0, level: 1});
-    gameAudio.playConfirmSelect();
+      const finalScore = scoreOverride ?? scoreRef.current;
+      const finalLevel = levelOverride ?? gameStateRef.current.level;
+      const nextGameState: GameState = {
+        status: outcome,
+        score: finalScore,
+        level: finalLevel,
+      };
+      gameStateRef.current = nextGameState;
+      setGameState(nextGameState);
+      gameAudio.syncMusicPlaying(false);
+      dirtyDrawRef.current = true;
 
-    setStats((prev) => {
-      const next = {...prev, gamesPlayed: prev.gamesPlayed + 1};
-      safeWriteStorage(STORAGE_KEYS.stats, next);
-      return next;
-    });
-  }, [clearRunTimers, seedBoardState]);
+      if (outcome === 'GAME_OVER') {
+        gameAudio.playDefeatMotif();
+      } else {
+        gameAudio.playVictoryFanfare();
+      }
+    },
+    [],
+  );
+
+  const startRunWithOrigin = useCallback(
+    (origin: StartOrigin) => {
+      const startTransition = tryStartRun(lifecycleRef.current, origin, {
+        isMenuOpen: isGameMenuOpenRef.current,
+      });
+      if (!startTransition.accepted) {
+        return;
+      }
+      lifecycleRef.current = startTransition.nextState;
+
+      gameAudio.unlock();
+      clearRunTimers();
+      isGameMenuOpenRef.current = false;
+      isHowToPlayOpenRef.current = false;
+      isSettingsOpenRef.current = false;
+      setThemeToast(null);
+      setScoreBump(false);
+      setIsGameMenuOpen(false);
+      setIsHowToPlayOpen(false);
+      setIsSettingsOpen(false);
+      setNewBestRun(false);
+
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+
+      seedBoardState(0);
+      launchGraceRef.current = getConfig('launchGraceSec');
+      const nextGameState: GameState = {
+        status: 'PLAYING',
+        score: 0,
+        level: 1,
+      };
+      gameStateRef.current = nextGameState;
+      setGameState(nextGameState);
+      gameAudio.playConfirmSelect();
+
+      const nextStats: RunStats = {
+        ...statsRef.current,
+        gamesPlayed: statsRef.current.gamesPlayed + 1,
+      };
+      statsRef.current = nextStats;
+      setStats(nextStats);
+      safeWriteStorage(STORAGE_KEYS.stats, nextStats);
+    },
+    [clearRunTimers, seedBoardState],
+  );
+
+  const startFromTitle = useCallback(
+    () => startRunWithOrigin('title'),
+    [startRunWithOrigin],
+  );
+  const restartFromEnd = useCallback(
+    () => startRunWithOrigin('end_screen'),
+    [startRunWithOrigin],
+  );
+  const restartFromPause = useCallback(
+    () => startRunWithOrigin('pause_restart'),
+    [startRunWithOrigin],
+  );
 
   const quitToMenu = useCallback(() => {
+    const exitTransition = tryExitToMenu(lifecycleRef.current);
+    if (!exitTransition.accepted) {
+      return;
+    }
+    lifecycleRef.current = exitTransition.nextState;
+
     clearRunTimers();
+    isGameMenuOpenRef.current = false;
+    isHowToPlayOpenRef.current = false;
+    isSettingsOpenRef.current = false;
     setThemeToast(null);
     setIsGameMenuOpen(false);
     setIsHowToPlayOpen(false);
     setIsSettingsOpen(false);
     seedBoardState(0);
-    setGameState({status: 'START', score: 0, level: 1});
+
+    const nextGameState: GameState = {status: 'START', score: 0, level: 1};
+    gameStateRef.current = nextGameState;
+    setGameState(nextGameState);
+    gameAudio.syncMusicPlaying(false);
     gameAudio.playCrispClick();
   }, [clearRunTimers, seedBoardState]);
 
@@ -503,18 +611,16 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     if (params.get('autostart') === '1' || params.has('autoplay')) {
       hasAutoplayedRef.current = true;
-      startRun();
+      startRunWithOrigin('autostart');
     }
-  }, [startRun]);
+  }, [startRunWithOrigin]);
 
   const queueDirection = useCallback((nextDir: Direction): boolean => {
-    if (
-      gameStateRef.current.status !== 'PLAYING' ||
+    const anyModalOpen =
       isGameMenuOpenRef.current ||
       isHowToPlayOpenRef.current ||
-      isSettingsOpenRef.current ||
-      dyingTimerRef.current > 0
-    ) {
+      isSettingsOpenRef.current;
+    if (!canSteerRun(lifecycleRef.current, anyModalOpen)) {
       return false;
     }
 
@@ -569,11 +675,12 @@ export default function App() {
       );
 
     const canSteerNow = () =>
-      gameStateRef.current.status === 'PLAYING' &&
-      !isGameMenuOpenRef.current &&
-      !isHowToPlayOpenRef.current &&
-      !isSettingsOpenRef.current &&
-      dyingTimerRef.current <= 0;
+      canSteerRun(
+        lifecycleRef.current,
+        isGameMenuOpenRef.current ||
+          isHowToPlayOpenRef.current ||
+          isSettingsOpenRef.current,
+      );
 
     const onTouchStart = (e: TouchEvent) => {
       if (!canSteerNow() || isInteractiveHudOrModal(e.target)) return;
@@ -753,30 +860,36 @@ export default function App() {
       const code = e.code;
 
       if (key === 'Escape' || code === 'Escape') {
+        if (e.repeat) return;
         if (isHowToPlayOpenRef.current) {
           e.preventDefault();
+          isHowToPlayOpenRef.current = false;
           setIsHowToPlayOpen(false);
           gameAudio.playCrispClick();
           return;
         }
         if (isSettingsOpenRef.current) {
           e.preventDefault();
+          isSettingsOpenRef.current = false;
           setIsSettingsOpen(false);
           gameAudio.playCrispClick();
           return;
         }
-        const status = gameStateRef.current.status;
-        if (status === 'PLAYING') {
+        const phase = lifecycleRef.current.phase;
+        if (phase === 'ACTIVE') {
           e.preventDefault();
-          setIsGameMenuOpen((prev) => !prev);
+          const nextPaused = !isGameMenuOpenRef.current;
+          isGameMenuOpenRef.current = nextPaused;
+          setIsGameMenuOpen(nextPaused);
           gameAudio.playCrispClick();
           return;
         }
-        if (status === 'GAME_OVER' || status === 'VICTORY') {
+        if (phase === 'ENDED') {
           e.preventDefault();
           quitToMenu();
           return;
         }
+        return;
       }
 
       if (
@@ -785,16 +898,17 @@ export default function App() {
         !isSettingsOpenRef.current &&
         !isGameMenuOpenRef.current
       ) {
-        const status = gameStateRef.current.status;
-        if (
-          status === 'START' ||
-          status === 'GAME_OVER' ||
-          status === 'VICTORY'
-        ) {
+        const phase = lifecycleRef.current.phase;
+        if (phase === 'IDLE' || phase === 'ENDED') {
+          if (e.repeat) return;
           const activeTag = document.activeElement?.tagName;
           if (activeTag !== 'BUTTON') {
             e.preventDefault();
-            startRun();
+            if (phase === 'IDLE') {
+              startFromTitle();
+            } else {
+              restartFromEnd();
+            }
             return;
           }
         }
@@ -802,21 +916,26 @@ export default function App() {
 
       if (
         (key === ' ' || code === 'Space' || key === 'p' || key === 'P') &&
-        gameStateRef.current.status === 'PLAYING' &&
+        lifecycleRef.current.phase === 'ACTIVE' &&
         !isHowToPlayOpenRef.current &&
         !isSettingsOpenRef.current
       ) {
+        if (e.repeat) return;
         e.preventDefault();
-        setIsGameMenuOpen((prev) => !prev);
+        const nextPaused = !isGameMenuOpenRef.current;
+        isGameMenuOpenRef.current = nextPaused;
+        setIsGameMenuOpen(nextPaused);
         gameAudio.playCrispClick();
         return;
       }
 
       if (
-        gameStateRef.current.status === 'PLAYING' &&
-        !isGameMenuOpenRef.current &&
-        !isHowToPlayOpenRef.current &&
-        !isSettingsOpenRef.current
+        canSteerRun(
+          lifecycleRef.current,
+          isGameMenuOpenRef.current ||
+            isHowToPlayOpenRef.current ||
+            isSettingsOpenRef.current,
+        )
       ) {
         if (key === 'ArrowUp' || key === 'w' || key === 'W' || code === 'KeyW') {
           e.preventDefault();
@@ -851,17 +970,22 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [queueDirection, quitToMenu, startRun]);
+  }, [queueDirection, quitToMenu, restartFromEnd, startFromTitle]);
 
   // Auto-pause cleanly when tab/app becomes hidden or page hides (iOS/Android app switch)
   useEffect(() => {
     const autoPause = () => {
       gestureStateRef.current = createSwipeGestureState();
-      if (
-        gameStateRef.current.status === 'PLAYING' &&
-        !isGameMenuOpenRef.current
-      ) {
+      if (canPauseRun(lifecycleRef.current, isGameMenuOpenRef.current)) {
+        isGameMenuOpenRef.current = true;
         setIsGameMenuOpen(true);
+      } else if (lifecycleRef.current.phase === 'DYING') {
+        const dyingSessionId = lifecycleRef.current.sessionId;
+        const finished = forceFinishDying(lifecycleRef.current, dyingSessionId);
+        if (finished.justEnded) {
+          lifecycleRef.current = finished.nextState;
+          commitTerminalOutcome('GAME_OVER', dyingSessionId);
+        }
       }
     };
     const onVisibilityChange = () => {
@@ -875,7 +999,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', autoPause);
     };
-  }, []);
+  }, [commitTerminalOutcome]);
 
   const spawnBurst = useCallback(
     (gridX: number, gridY: number, color: string, count: number) => {
@@ -982,21 +1106,30 @@ export default function App() {
       dirtyDrawRef.current = true;
     }
 
-    if (
-      gameStateRef.current.status !== 'PLAYING' ||
+    const anyModalOpen =
       isGameMenuOpenRef.current ||
       isHowToPlayOpenRef.current ||
-      isSettingsOpenRef.current
-    ) {
+      isSettingsOpenRef.current;
+    if (anyModalOpen) {
       return;
     }
 
-    if (dyingTimerRef.current > 0) {
-      dyingTimerRef.current -= deltaTime;
-      if (dyingTimerRef.current <= 0) {
-        dyingTimerRef.current = 0;
-        setGameState((prev) => ({...prev, status: 'GAME_OVER'}));
+    const sessionId = lifecycleRef.current.sessionId;
+
+    if (lifecycleRef.current.phase === 'DYING') {
+      const deathProgress = advanceDeathTimer(
+        lifecycleRef.current,
+        sessionId,
+        deltaTime,
+      );
+      lifecycleRef.current = deathProgress.nextState;
+      if (deathProgress.justEnded) {
+        commitTerminalOutcome('GAME_OVER', sessionId);
       }
+      return;
+    }
+
+    if (!canStepSimulation(lifecycleRef.current, sessionId, false)) {
       return;
     }
 
@@ -1013,7 +1146,8 @@ export default function App() {
 
     while (
       tickAccumMsRef.current >= activeStepDurationMsRef.current &&
-      stepsThisFrame < maxStepsPerFrame
+      stepsThisFrame < maxStepsPerFrame &&
+      canStepSimulation(lifecycleRef.current, sessionId, false)
     ) {
       tickAccumMsRef.current -= activeStepDurationMsRef.current;
       stepsThisFrame += 1;
@@ -1040,13 +1174,30 @@ export default function App() {
           tickAccumMsRef.current = 0;
           break;
         }
-        dyingTimerRef.current = reduced ? 0.05 : 0.3;
+        const deathDuration = reduced ? 0.05 : 0.3;
+        const deathTransition = tryBeginCollisionDeath(
+          lifecycleRef.current,
+          sessionId,
+          deathDuration,
+        );
+        if (!deathTransition.accepted) {
+          tickAccumMsRef.current = 0;
+          break;
+        }
+        lifecycleRef.current = deathTransition.nextState;
+        gestureStateRef.current = createSwipeGestureState();
+        turnQueueRef.current = [];
+        tickAccumMsRef.current = 0;
+
         shakeTimerRef.current = reduced ? 0 : 0.32;
         crashFlashRef.current = 1;
         spawnBurst(snake[0].x, snake[0].y, blendedThemeRef.current.food, 16);
         gameAudio.playCrashImpact();
         triggerHaptic([30, 40, 30]);
-        tickAccumMsRef.current = 0;
+
+        if (deathTransition.immediateEnd) {
+          commitTerminalOutcome('GAME_OVER', sessionId);
+        }
         break;
       }
 
@@ -1090,15 +1241,17 @@ export default function App() {
           gameAudio.playCoinPickup(nextScore % GAME_CONFIG.foodPerTheme);
         }
 
-        setStats((prev) => {
-          const next: RunStats = {
-            ...prev,
-            totalFood: prev.totalFood + 1,
-            highestThemeIndex: Math.max(prev.highestThemeIndex, nextIdx),
-          };
-          safeWriteStorage(STORAGE_KEYS.stats, next);
-          return next;
-        });
+        const nextStats: RunStats = {
+          ...statsRef.current,
+          totalFood: statsRef.current.totalFood + 1,
+          highestThemeIndex: Math.max(
+            statsRef.current.highestThemeIndex,
+            nextIdx,
+          ),
+        };
+        statsRef.current = nextStats;
+        setStats(nextStats);
+        safeWriteStorage(STORAGE_KEYS.stats, nextStats);
 
         triggerHaptic(12);
 
@@ -1116,28 +1269,33 @@ export default function App() {
         const nextLevel = nextIdx + 1;
 
         if (stepRes.outcome === 'victory') {
-          spawnBurst(
-            stepRes.nextSnake[0].x,
-            stepRes.nextSnake[0].y,
-            nextTheme.accent,
-            28,
+          const victoryTransition = tryCompleteVictory(
+            lifecycleRef.current,
+            sessionId,
           );
-          setGameState({
-            status: 'VICTORY',
-            score: nextScore,
-            level: nextLevel,
-          });
+          if (victoryTransition.accepted) {
+            lifecycleRef.current = victoryTransition.nextState;
+            spawnBurst(
+              stepRes.nextSnake[0].x,
+              stepRes.nextSnake[0].y,
+              nextTheme.accent,
+              28,
+            );
+            commitTerminalOutcome('VICTORY', sessionId, nextScore, nextLevel);
+          }
           tickAccumMsRef.current = 0;
           break;
         } else {
           if (stepRes.nextFood) {
             foodRef.current = stepRes.nextFood;
           }
-          setGameState((prev) => ({
-            ...prev,
+          const updatedState: GameState = {
+            ...gameStateRef.current,
             score: nextScore,
             level: nextLevel,
-          }));
+          };
+          gameStateRef.current = updatedState;
+          setGameState(updatedState);
         }
       }
 
@@ -1369,11 +1527,10 @@ export default function App() {
     const prevSnake = prevSnakeRef.current;
     if (snake.length > 0) {
       const canInterp =
-        gameStateRef.current.status === 'PLAYING' &&
+        lifecycleRef.current.phase === 'ACTIVE' &&
         !isGameMenuOpenRef.current &&
         !isHowToPlayOpenRef.current &&
         !isSettingsOpenRef.current &&
-        dyingTimerRef.current <= 0 &&
         launchGraceRef.current <= 0 &&
         prevSnake.length > 0;
 
@@ -1535,18 +1692,19 @@ export default function App() {
 
   useEffect(() => {
     let raf = 0;
+    let disposed = false;
     let lastTime = performance.now();
     let skipWarmupFrames = 10;
 
     const scheduleNext = () => {
-      if (!document.hidden && raf === 0) {
+      if (!disposed && !document.hidden && raf === 0) {
         raf = requestAnimationFrame(loop);
       }
     };
 
     const loop = (now: number) => {
       raf = 0;
-      if (document.hidden) {
+      if (disposed || document.hidden) {
         return;
       }
 
@@ -1555,7 +1713,7 @@ export default function App() {
       const dt = Math.min(rawDtMs / 1000, 0.05);
 
       const isActivelyPlaying =
-        gameStateRef.current.status === 'PLAYING' &&
+        lifecycleRef.current.phase === 'ACTIVE' &&
         !isGameMenuOpenRef.current &&
         !isHowToPlayOpenRef.current &&
         !isSettingsOpenRef.current;
@@ -1592,7 +1750,8 @@ export default function App() {
         popupsRef.current.length > 0 ||
         shakeTimerRef.current > 0 ||
         crashFlashRef.current > 0 ||
-        themeFadeProgressRef.current < 1;
+        themeFadeProgressRef.current < 1 ||
+        lifecycleRef.current.phase === 'DYING';
 
       if (isActivelyPlaying || hasPendingVfx || dirtyDrawRef.current) {
         const ctx = canvasRef.current?.getContext('2d');
@@ -1606,6 +1765,7 @@ export default function App() {
     };
 
     const onVisibilityResume = () => {
+      if (disposed) return;
       if (!document.hidden) {
         lastTime = performance.now();
         skipWarmupFrames = 10;
@@ -1621,8 +1781,12 @@ export default function App() {
     scheduleNext();
 
     return () => {
+      disposed = true;
       document.removeEventListener('visibilitychange', onVisibilityResume);
-      if (raf !== 0) cancelAnimationFrame(raf);
+      if (raf !== 0) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
     };
   }, []);
 
@@ -1688,7 +1852,18 @@ export default function App() {
         difficulty={difficulty}
         scoreBump={scoreBump}
         onOpenMenu={() => {
+          if (
+            !canPauseRun(
+              lifecycleRef.current,
+              isGameMenuOpenRef.current ||
+                isHowToPlayOpenRef.current ||
+                isSettingsOpenRef.current,
+            )
+          ) {
+            return;
+          }
           gameAudio.playCrispClick();
+          isGameMenuOpenRef.current = true;
           setIsGameMenuOpen(true);
         }}
       />
@@ -1731,13 +1906,15 @@ export default function App() {
           bestScore={bestScore}
           difficulty={difficulty}
           stats={stats}
-          onStart={startRun}
+          onStart={startFromTitle}
           onOpenSettings={() => {
             gameAudio.playCrispClick();
+            isSettingsOpenRef.current = true;
             setIsSettingsOpen(true);
           }}
           onOpenHowToPlay={() => {
             gameAudio.playCrispClick();
+            isHowToPlayOpenRef.current = true;
             setIsHowToPlayOpen(true);
           }}
         />
@@ -1751,19 +1928,22 @@ export default function App() {
           assistOn={assistOn}
           onResume={() => {
             gameAudio.playCrispClick();
+            isGameMenuOpenRef.current = false;
             setIsGameMenuOpen(false);
           }}
-          onRestart={startRun}
+          onRestart={restartFromPause}
           onQuitToMenu={quitToMenu}
           onToggleSfx={toggleSfx}
           onToggleMusic={toggleMusic}
           onToggleAssist={toggleAssist}
           onOpenSettings={() => {
             gameAudio.playCrispClick();
+            isSettingsOpenRef.current = true;
             setIsSettingsOpen(true);
           }}
           onOpenHowToPlay={() => {
             gameAudio.playCrispClick();
+            isHowToPlayOpenRef.current = true;
             setIsHowToPlayOpen(true);
           }}
         />
@@ -1784,6 +1964,7 @@ export default function App() {
           onToggleAssist={toggleAssist}
           onClose={() => {
             gameAudio.playCrispClick();
+            isSettingsOpenRef.current = false;
             setIsSettingsOpen(false);
           }}
         />
@@ -1794,6 +1975,7 @@ export default function App() {
         <HowToPlayOverlay
           onClose={() => {
             gameAudio.playCrispClick();
+            isHowToPlayOpenRef.current = false;
             setIsHowToPlayOpen(false);
           }}
         />
@@ -1809,7 +1991,7 @@ export default function App() {
           totalCells={totalCells}
           activeTheme={activeTheme}
           newBestRun={newBestRun}
-          onPlayAgain={startRun}
+          onPlayAgain={restartFromEnd}
           onMainMenu={quitToMenu}
         />
       )}

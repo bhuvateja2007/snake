@@ -41,6 +41,7 @@ export const StartOverlay: React.FC<StartOverlayProps> = ({
 }) => {
   return (
     <div
+      data-testid="start-overlay"
       className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/80 p-3 sm:p-6"
       role="dialog"
       aria-modal="true"
@@ -148,6 +149,7 @@ export const PauseMenuOverlay: React.FC<PauseMenuOverlayProps> = ({
 }) => {
   return (
     <div
+      data-testid="pause-overlay"
       className="fixed inset-0 z-45 flex items-center justify-center bg-slate-950/80 p-3 sm:p-6"
       role="dialog"
       aria-modal="true"
@@ -163,6 +165,7 @@ export const PauseMenuOverlay: React.FC<PauseMenuOverlayProps> = ({
         <button
           type="button"
           autoFocus
+          data-testid="pause-resume-button"
           onClick={onResume}
           className="w-full min-h-[48px] bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-base rounded-xl px-4 py-2.5 flex items-center justify-center gap-2 whitespace-nowrap">
           <Play size={18} />
@@ -172,6 +175,7 @@ export const PauseMenuOverlay: React.FC<PauseMenuOverlayProps> = ({
         <div className="w-full grid grid-cols-2 gap-2">
           <button
             type="button"
+            data-testid="pause-restart-button"
             onClick={onRestart}
             className="min-h-[46px] bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 rounded-xl px-3 py-2 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 whitespace-nowrap">
             <RotateCw size={16} />
@@ -180,6 +184,7 @@ export const PauseMenuOverlay: React.FC<PauseMenuOverlayProps> = ({
 
           <button
             type="button"
+            data-testid="pause-menu-button"
             onClick={onQuitToMenu}
             className="min-h-[46px] bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 rounded-xl px-3 py-2 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 whitespace-nowrap">
             <Home size={16} />
@@ -453,6 +458,8 @@ export const EndGameOverlay: React.FC<EndGameOverlayProps> = ({
 
   return (
     <div
+      data-testid="endgame-overlay"
+      data-status={status}
       className="fixed inset-0 z-45 flex items-center justify-center bg-slate-950/82 p-3 sm:p-6"
       role="dialog"
       aria-modal="true"
@@ -484,7 +491,9 @@ export const EndGameOverlay: React.FC<EndGameOverlayProps> = ({
             <span className="text-[10px] uppercase text-slate-400 font-bold">
               Score
             </span>
-            <span className="text-xl font-extrabold text-white">{score}</span>
+            <span data-testid="endgame-score" className="text-xl font-extrabold text-white">
+              {score}
+            </span>
           </div>
           <div className="flex flex-col">
             <span className="text-[10px] uppercase text-slate-400 font-bold">
@@ -522,6 +531,7 @@ export const EndGameOverlay: React.FC<EndGameOverlayProps> = ({
 
           <button
             type="button"
+            data-testid="endgame-main-menu"
             onClick={onMainMenu}
             className="w-full min-h-[46px] bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 font-bold text-sm rounded-xl px-4 py-2.5 flex items-center justify-center gap-2 whitespace-nowrap">
             <Home size={18} />
